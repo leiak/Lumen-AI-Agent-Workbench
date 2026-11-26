@@ -27,6 +27,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Protocol, runtime_checkable
 
 from .messages import MessageBuffer
+from .run_config import ConfigSnapshot
 from .trajectory import Trajectory
 
 SCHEMA_VERSION = 1
@@ -105,6 +106,17 @@ class Checkpoint:
     pending_approval: dict[str, Any] | None = None
     gate_attempts: int = 0
     created_at: str = ""
+    # **运行配置的快照**（可选）：续跑时核对「当初那次」与「现在这次」。
+    #
+    # **可选 + 加法**：`SCHEMA_VERSION` 没有跟着升——旧文件缺这个键，
+    # 语义是「没有快照」（没法核对），不是「坏文件」。升版本会让
+    # `from_dict` 直接拒收，本机 `runs/` 里已有的旧检查点全部读不出来
+    # （见 ADR-0012）。
+    #
+    # **为什么是 dict 而不是几个新字段**：新字段若也走 `_int_field` 校验，
+    # 就得跟 `loop.py` 的 `_counter_problem` 保持同一套口径——
+    # 嵌套一个 dict 就绕开了那套「计数器」语义（它本来就不是计数器）。
+    config_snapshot: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +136,9 @@ class Checkpoint:
             ),
             "gate_attempts": self.gate_attempts,
             "created_at": self.created_at,
+            "config_snapshot": (
+                dict(self.config_snapshot) if self.config_snapshot is not None else None
+            ),
         }
 
     @classmethod
@@ -137,6 +152,17 @@ class Checkpoint:
             )
         messages = list(data.get("messages") or [])
         trajectory = dict(data.get("trajectory") or {})
+        # 配置快照：**有就必须是字典**。形状坏了在读盘时就炸——
+        # 潜伏到 resume() 里再炸，报错会离真正的原因十万八千里。
+        config_snapshot = data.get("config_snapshot")
+        if config_snapshot is not None and not isinstance(config_snapshot, dict):
+            raise ValueError(
+                f"config_snapshot 必须是字典，得到 {type(config_snapshot).__name__}"
+            )
+        if config_snapshot is not None:
+            # 快照**里面**的形状也在这里验：坏数据在读盘时就炸，
+            # 而不是潜伏到 resume() 里才炸（那时报错会离原因十万八千里）。
+            ConfigSnapshot.from_dict(config_snapshot)
         # **立刻**解析一遍：结构坏了要在读盘时就炸出来，
         # 而不是潜伏到 resume() 里变成一个裸 KeyError——
         # 报错指向 Message.from_dict，离真正的原因十万八千里。
@@ -153,6 +179,7 @@ class Checkpoint:
             pending_approval=data.get("pending_approval"),
             gate_attempts=_int_field(data, "gate_attempts", 0),
             created_at=data.get("created_at", ""),
+            config_snapshot=config_snapshot,
         )
 
 

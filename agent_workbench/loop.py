@@ -31,6 +31,7 @@ from .gates import Gate, GateVerdict, format_gate_feedback, run_gates
 from .messages import ROLE_ASSISTANT, ROLE_TOOL, MessageBuffer, ToolCall, ToolResult
 from .models import Model, ModelRequest
 from .retry import RetryPolicy, call_with_retry
+from .run_config import ConfigDriftError, ConfigSnapshot, diff_snapshots, snapshot_config
 from .tools import ToolRegistry
 from .trajectory import Telemetry, Trajectory
 
@@ -239,6 +240,13 @@ class AgentConfig:
     #
     # **重试不消耗轮次**：重试发生在同一轮里（`turns_used` 在调用前就加过了）。
     model_retry: RetryPolicy = RetryPolicy()
+    # 续跑时是否**跳过**配置漂移核对。默认 False（要核对）。
+    #
+    # 漂移 = 「当初那次」与「现在这次」的世界观对不上（换了模型、换了提示词、
+    # 门不见了、护栏没了、审批通道没了）——见 `run_config.py`。
+    # 这个开关是**显式绕过**：确认过差异还要续跑时才打开。
+    # 打开也只是跳过检查，**不改任何行为**；而且绕过的痕迹会记进轨迹。
+    allow_config_drift: bool = False
 
     def __setattr__(self, name: str, value: Any) -> None:
         """每次给 `gates` 赋值，都把它**物化**成一份 tuple——**配置自己持有**。
@@ -1472,6 +1480,79 @@ class ReActLoop:
 
     # -- 检查点与暂停 ------------------------------------------------------
 
+    def _check_config_drift(
+        self, cp: Checkpoint, *, allow_config_drift: bool | None = None
+    ) -> None:
+        """续跑时核对配置：当初那次与现在这次对不上就报错。
+
+        **为什么报错而不只是警告**：续跑用的是**调用方现在的**配置。
+        换了模型、换了提示词、门不见了、护栏没了——
+        续跑出来的结果和当初那次根本不是一回事，而**看上去一切正常**。
+        这正是「静默降级」最坏的那种：跑完了，交付了，只是交付的是另一件事。
+
+        **方向性**：只拦「变松的」（门少了、护栏没了）。
+        变严的（门多了、护栏多了）放行——那不是风险（见 `run_config.py`）。
+        审批通道看有没有挂起的审批事项（见 `run_config.py` 的那条规则）。
+
+        **旧检查点（没有快照）**：不报错——那会让所有旧检查点都续跑不了——
+        但要说清楚「这次没核对过」。
+        """
+        allowed = (
+            self.config.allow_config_drift
+            if allow_config_drift is None
+            else allow_config_drift
+        )
+        raw = cp.config_snapshot
+        if raw is None:
+            self.trajectory.record(
+                self.trajectory.turns_used,
+                "warning",
+                text="这份检查点没有配置快照，没法核对配置是否漂移",
+            )
+            return
+        try:
+            old = ConfigSnapshot.from_dict(raw)
+        except Exception as exc:  # noqa: BLE001 - 坏数据一律 fail-closed
+            raise ValueError(
+                f"检查点里的配置快照不可用：{type(exc).__name__}: {exc}"
+            ) from exc
+        diff = diff_snapshots(
+            old,
+            self._config_snapshot(),
+            # 「还有没有挂起的审批事项」决定「审批通道没了」安不安全：
+            # 挂着 -> 这次调用一定停着等人；没挂 -> 后续破坏性调用会静悄悄执行。
+            pending_approval=cp.pending_approval is not None,
+        )
+        for note in diff.notes:
+            self.trajectory.record(self.trajectory.turns_used, "warning", text=note)
+        if not diff.drifted:
+            return
+        if allowed:
+            # 绕过是**显式**的——但不能静默：痕迹要留在轨迹里。
+            self.trajectory.record(
+                self.trajectory.turns_used,
+                "warning",
+                text="配置漂移被显式忽略：" + "；".join(diff.drifts),
+            )
+            return
+        raise ConfigDriftError(self._run_id, diff.drifts)
+
+    def _config_snapshot(self) -> ConfigSnapshot:
+        """这次运行的配置快照。
+
+        **只拍「世界观」，不拍「预算」**：模型、提示词、门、护栏、审批通道。
+        轮次/token 预算**刻意不拍**——那是被 ADR-0006 背书的运维旋钮
+        （调大预算再 resume 是被支持的路径），把它算成漂移就堵死了那条路。
+        规则住在 `run_config.py`（见那里的模块说明）。
+        """
+        return snapshot_config(
+            model=self.config.model,
+            system_prompt=self.config.system_prompt,
+            gates=self._gates,
+            guardrail=self.config.guardrail,
+            approval_policy=self.config.approval_policy,
+        )
+
     def _make_checkpoint(self, *, pending_approval: dict[str, Any] | None = None) -> Checkpoint:
         """造一个当前状态的检查点（不落盘）。
 
@@ -1489,6 +1570,7 @@ class ReActLoop:
             pending_approval=pending_approval,
             gate_attempts=self._gate_attempts,
             created_at=datetime.now(timezone.utc).isoformat(),
+            config_snapshot=self._config_snapshot().to_dict(),
         )
 
     def _advance_checkpoint(
@@ -1510,6 +1592,14 @@ class ReActLoop:
         cp.total_tokens = self.trajectory.total_tokens
         cp.pending_approval = pending_approval
         cp.gate_attempts = self._gate_attempts
+        # 配置快照是**这次运行的身份**（「当初那次是怎么配的」），
+        # 不是状态——状态会往前走，身份不会。
+        # 所以**只在还没有的时候补一次，绝不覆盖**：
+        # 补的是**当前**这份配置（原来那份已经无从得知，
+        # 而这次续跑就是在当前配置下继续的），
+        # 而「原来那份没核对过」这件事已经记进轨迹了。
+        if cp.config_snapshot is None:
+            cp.config_snapshot = self._config_snapshot().to_dict()
         return cp
 
     def _persist(self, cp: Checkpoint) -> None:
@@ -1916,12 +2006,19 @@ class ReActLoop:
         return decisions
 
     def resume(
-        self, cp: Checkpoint, *, approval: ApprovalDecision | None = None
+        self,
+        cp: Checkpoint,
+        *,
+        approval: ApprovalDecision | None = None,
+        allow_config_drift: bool | None = None,
     ) -> AgentResult:
         """从检查点恢复。
 
         `approval` 是针对 `cp.pending_approval` 的决定；不传就再问一次策略
         （**没配策略时问不出结果 = 继续停着**，不是放行）。
+
+        `allow_config_drift` 覆盖配置里的同名开关（不传就用配置那份）。
+        它只**跳过**漂移核对，不改任何行为；绕过的痕迹会记进轨迹。
 
         恢复**不重放用户消息**，也不重新调用模型去生成那条工具调用——
         它精确续在**那一次挂起的调用**上：批准了就执行它，拒绝了就回灌 denied 观察。
@@ -1985,6 +2082,12 @@ class ReActLoop:
         self._approval_active = (
             self.config.approval_policy is not None or cp.pending_approval is not None
         )
+
+        # --- 配置漂移核对 ------------------------------------------------
+        # 放在**状态还原之后、驱动模型之前**：
+        #   * 还原之后 -> 快照与「当初那次」都到手了，比得出；
+        #   * 驱动之前 -> 配置对不上就不该再发请求。
+        self._check_config_drift(cp, allow_config_drift=allow_config_drift)
 
         if cp.pending_approval is None:
             # 没有挂起的事：缓冲区形状必须本来就是**完整**的。

@@ -7,10 +7,13 @@
     tools.py       工具注册表（错误永不抛到循环里）
     trajectory.py  轨迹记录 + OpenTelemetry span
     models.py      模型适配器（Anthropic / DeepSeek / 离线脚本）
+    errors.py      模型调用失败的错误分类（可重试 / 不可重试）
+    retry.py       模型调用的重试策略（退避 + 抖动）
     loop.py        ReAct 循环、停止条件、轮次预算
     approval.py    人在环审批闸门（破坏性工具先问人）
     gates.py       验证门（交付前的验收）
     checkpoint.py  检查点与恢复（中断可续跑）
+    run_config.py  运行配置快照与漂移核对（续跑前对一次配置）
     skills.py      本地 markdown 技能库 -> 模型可调用的 skill 工具
     web.py         HTTP 抓取 / 汇率获取（harness 层工具，不是 bash）
     workbench.py   示例工具 + 真实模型上的三件套装配
@@ -47,6 +50,14 @@ from .checkpoint import (
     MemoryCheckpointStore,
 )
 from .config import DEFAULT_MODEL, SYSTEM_PROMPT, load_dotenv
+from .errors import (
+    ModelAuthError,
+    ModelBadRequestError,
+    ModelConnectionError,
+    ModelError,
+    ModelRateLimitError,
+    ModelServerError,
+)
 from .gates import (
     AlwaysPass,
     CallableGate,
@@ -93,6 +104,8 @@ from .models import (
     ModelResponse,
     ScriptedModel,
 )
+from .retry import RetryPolicy
+from .run_config import ConfigDriftError, ConfigSnapshot
 from .skills import (
     Skill,
     SkillLoadError,
@@ -134,6 +147,8 @@ __all__ = [
     "Checkpoint",
     "CheckpointError",
     "CheckpointStore",
+    "ConfigDriftError",
+    "ConfigSnapshot",
     "DEFAULT_CHECKPOINT_DIR",
     "DEFAULT_GATE_PATTERN",
     "DEFAULT_MODEL",
@@ -150,8 +165,14 @@ __all__ = [
     "Message",
     "MessageBuffer",
     "Model",
+    "ModelAuthError",
+    "ModelBadRequestError",
+    "ModelConnectionError",
+    "ModelError",
+    "ModelRateLimitError",
     "ModelRequest",
     "ModelResponse",
+    "ModelServerError",
     "ROLES",
     "ROLE_ASSISTANT",
     "ROLE_FINAL",
@@ -159,6 +180,7 @@ __all__ = [
     "ROLE_USER",
     "ReActLoop",
     "RegexGate",
+    "RetryPolicy",
     "STOP_API_ERROR",
     "STOP_CHECKPOINT_INVALID",
     "STOP_COMPLETED",

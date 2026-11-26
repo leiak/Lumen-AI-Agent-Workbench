@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import pytest
 
-from agent_workbench import cli
+from agent_workbench import cli, workbench
 from agent_workbench.demo import DemoInvariantError
+from agent_workbench.models import ScriptedModel
 
 
 def test_two_demo_switches_are_rejected_instead_of_silently_dropped():
@@ -69,3 +70,96 @@ def test_internal_invariant_failure_is_not_reported_as_a_config_error(capsys, mo
     assert "内部错误" in err, "内部问题该说成内部错误"
     assert "配置错误" not in err, "别把内部问题说成配置问题——那会把人引向 .env"
     assert "暂停之后没有留下检查点" in err, "错误文本要原样带出来"
+
+
+# ---------------------------------------------------------------------------
+# 配置漂移
+# ---------------------------------------------------------------------------
+
+
+def _patch_model(monkeypatch, name: str = "model-a") -> None:
+    """把命令行用的模型换成脚本模型——离线，不联网。
+
+    名字跟着 `--model` 走：这样「换了个模型续跑」在命令行上真的发生，
+    而不是模型适配器内部换了剧本、名字没变。
+    """
+
+    def fake_build_model(provider: str, model_name: str | None = None):
+        return ScriptedModel([{"text": "好了"}], name=model_name or name)
+
+    monkeypatch.setattr(workbench, "build_model", fake_build_model)
+
+
+def test_allow_config_drift_without_a_resume_is_rejected():
+    """这个开关只对续跑有意义——没有「当初那次」，就没有可比的东西。
+
+    静默忽略 = 用户以为放行了什么，其实什么都没发生。
+    """
+    assert cli.main(["--deepseek", "--allow-config-drift"]) == 2
+
+
+def test_a_config_drift_on_the_command_line_is_reported_as_such(
+    monkeypatch, tmp_path, capsys
+):
+    """换了模型续跑 -> 退出码 2 + 「配置不一致」，别混进「配置错误」里。
+
+    「配置错误」会把人引向 `.env`，而真正该做的是决定要不要换配置。
+    """
+    _patch_model(monkeypatch)
+    assert (
+        cli.main(
+            [
+                "--deepseek",
+                "--with-checkpoint",
+                str(tmp_path),
+                "--run-id",
+                "job-1",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # 这次换个模型续跑。
+    assert (
+        cli.main(
+            [
+                "--deepseek",
+                "--with-checkpoint",
+                str(tmp_path),
+                "--resume-run",
+                "job-1",
+                "--model",
+                "model-b",
+            ]
+        )
+        == 2
+    )
+    err = capsys.readouterr().err
+    assert "配置不一致" in err, err
+    assert "模型" in err, err
+
+
+def test_the_bypass_flag_lets_the_command_line_run_through(
+    monkeypatch, tmp_path, capsys
+):
+    """确认过差异还要续跑 -> `--allow-config-drift` 放行。"""
+    _patch_model(monkeypatch)
+    cli.main(["--deepseek", "--with-checkpoint", str(tmp_path), "--run-id", "job-1"])
+    capsys.readouterr()
+
+    assert (
+        cli.main(
+            [
+                "--deepseek",
+                "--with-checkpoint",
+                str(tmp_path),
+                "--resume-run",
+                "job-1",
+                "--model",
+                "model-b",
+                "--allow-config-drift",
+            ]
+        )
+        == 0
+    )

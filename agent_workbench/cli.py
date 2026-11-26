@@ -21,6 +21,7 @@
   --with-approval         打开审批闸门：破坏性工具在终端里问人
   --run-id ID             运行标识（检查点的文件名，默认 run）
   --resume-run ID         从检查点续跑某次运行
+  --allow-config-drift    续跑时跳过配置漂移核对（确认要换配置时才加）
 
 修饰符**只给真实模型运行时**才有意义；单独给会报错退出（退出码 2），
 不静默忽略——静默忽略就是「用户以为开上了验证门，其实没有」。
@@ -50,6 +51,7 @@ from .demo import (
     demo_skill,
 )
 from .loop import STOP_COMPLETED, STOP_FINISH, STOP_PENDING_APPROVAL
+from .run_config import ConfigDriftError
 from .self_test import self_test
 from .workbench import (
     DEFAULT_CHECKPOINT_DIR,
@@ -76,6 +78,7 @@ def _modifier_problem(args: argparse.Namespace) -> str | None:
             ("--with-approval", bool(args.with_approval)),
             ("--run-id", args.run_id is not None),
             ("--resume-run", args.resume_run is not None),
+            ("--allow-config-drift", bool(getattr(args, "allow_config_drift", False))),
         )
         if given
     ]
@@ -86,6 +89,10 @@ def _modifier_problem(args: argparse.Namespace) -> str | None:
             f"{'、'.join(used)} 只对真实模型运行（--live / --deepseek）有意义；"
             "离线演示里三件套各有各的开关"
         )
+    if getattr(args, "allow_config_drift", False) and args.resume_run is None:
+        # 没有续跑就没有「当初那次」——这个开关没有对象。
+        # 静默忽略 = 用户以为放行了什么，其实什么都没发生。
+        return "--allow-config-drift 只对续跑（--resume-run）有意义"
     if args.resume_run is not None and args.prompt is not None:
         return (
             "--resume-run 与 --prompt 不能同时给：续跑的任务来自检查点，"
@@ -127,10 +134,17 @@ def _resume_command(args: argparse.Namespace, checkpoint_dir: str, run_id: str) 
 
     **审批开关必须带上**：审批策略住在配置里，**不在检查点里**——
     少带一个 `--with-approval`，恢复时会「决定不了」而再次停下。
+
+    **模型也必须带上**（给了 `--model` 的时候）：续跑时配置要对得上
+    （换了模型会被漂移核对拦下，见 `run_config.py`），
+    而模型 id 也不在检查点里——这条命令得**自己复现**当初那次配置，
+    否则它自己印出来的命令就会被自己拦下。
     """
     parts = ["python main.py", "--deepseek" if args.deepseek else "--live"]
     if args.with_gate is not None:
         parts.append(f'--with-gate "{args.with_gate}"')
+    if args.model is not None:
+        parts.append(f"--model {args.model}")
     parts.append(f"--with-checkpoint {checkpoint_dir}")
     parts.append("--with-approval")
     parts.append(f"--resume-run {run_id}")
@@ -219,6 +233,7 @@ def _run_online(args: argparse.Namespace) -> int:
         approval_policy=policy,
         run_id=run_id,
         resume_run=args.resume_run,
+        allow_config_drift=bool(getattr(args, "allow_config_drift", False)),
     )
     print(result.trajectory.render())
     print("\n最终答案:", result.answer)
@@ -294,6 +309,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="从检查点续跑某次运行（配合 --with-checkpoint 的目录）",
     )
+    parser.add_argument(
+        "--allow-config-drift",
+        action="store_true",
+        help="续跑时跳过配置漂移核对（确认要换模型/换门时才加，必须配 --resume-run）",
+    )
     return parser
 
 
@@ -334,6 +354,12 @@ def main(argv: list[str] | None = None) -> int:
         # 说成「配置错误」会把人引向 `.env`，而真正该看的是循环本身。
         print(f"内部错误：{exc}", file=sys.stderr)
         return 1
+    except ConfigDriftError as exc:
+        # 配置漂移**不是**「配置写错了」——是你要的两件事对不上。
+        # 说成「配置错误」会把人引向 `.env`，而真正该做的是决定要不要换配置。
+        # 单独一个分支：它自带该怎么做的说明（绕过开关）。
+        print(f"配置不一致：{exc}", file=sys.stderr)
+        return 2
     except RuntimeError as exc:
         # 缺凭证/缺依赖这类配置问题，给一行清楚的提示，而不是一屏 traceback
         print(f"配置错误：{exc}", file=sys.stderr)

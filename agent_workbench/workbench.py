@@ -299,6 +299,7 @@ def run_workbench(
     resume_run: str | None = None,
     registry: ToolRegistry | None = None,
     model: Model | None = None,
+    allow_config_drift: bool = False,
 ) -> AgentResult:
     """跑一次运行，三件套按需接上。
 
@@ -310,11 +311,16 @@ def run_workbench(
       * `approval_policy` —— 审批策略；`None` = 不开审批（ADR-0002 的默认）；
       * `run_id` —— 本次运行的标识（检查点的文件名）；
       * `resume_run` —— 续跑哪一次运行（从 `checkpoint_dir` 里读）；
-      * `registry` / `model` —— 换掉示例工具 / 模型（测试与自定义用）。
+      * `registry` / `model` —— 换掉示例工具 / 模型（测试与自定义用）；
+      * `allow_config_drift` —— 续跑时**跳过**配置漂移核对（默认不跳）。
 
     **续跑时不传 `approval`**：`resume()` 会**重新问一次策略**。
     人先前给过的批准不可再推导，但策略问得出「这次批不批」——
     不问就等于把「已经批过了」和「还没批」混成同一件事。
+
+    **续跑时配置对不上会报错**（`ConfigDriftError`）：
+    换了模型、门不见了、护栏没了——那不是同一次运行的后半段。
+    确认要那样续跑，就把 `allow_config_drift=True` 传进来。
     """
     load_dotenv()
 
@@ -337,6 +343,7 @@ def run_workbench(
         checkpoint_store=store,
         approval_policy=approval_policy,
         run_id=run_id,
+        allow_config_drift=allow_config_drift,
     )
     loop = ReActLoop(model=model, registry=registry, config=config)
 
@@ -348,7 +355,7 @@ def run_workbench(
             raise RuntimeError(
                 f"找不到运行 {resume_run!r} 的检查点（目录 {checkpoint_dir}）"
             )
-        return loop.resume(cp)
+        return loop.resume(cp, allow_config_drift=allow_config_drift)
     return loop.run(task)
 
 

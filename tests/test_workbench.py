@@ -206,7 +206,12 @@ def test_run_workbench_rejects_an_unknown_provider():
 
 
 def test_run_workbench_pauses_and_then_resumes_the_same_run(tmp_path):
-    """破坏性工具要审批 -> 暂停并存检查点 -> 批准 -> 从断点续跑并真的执行。"""
+    """破坏性工具要审批 -> 暂停并存检查点 -> 批准 -> 从断点续跑并真的执行。
+
+    **两次跑用同一个模型身份**：续跑时的配置漂移核对会看「当初那次」
+    用的模型是谁（见 `tests/test_config_drift.py`）。这里测的是
+    「暂停 -> 续跑」这条流程，模型身份保持不变才不会先被漂移拦下。
+    """
     registry, calls = _destructive_registry()
     script = [
         {
@@ -217,7 +222,7 @@ def test_run_workbench_pauses_and_then_resumes_the_same_run(tmp_path):
 
     paused = workbench.run_workbench(
         provider="deepseek",
-        model=ScriptedModel(script, name="scripted-pause"),
+        model=ScriptedModel(script, name="scripted-workbench"),
         registry=registry,
         approval_policy=_Nobody(),
         checkpoint_dir=str(tmp_path),
@@ -237,7 +242,7 @@ def test_run_workbench_pauses_and_then_resumes_the_same_run(tmp_path):
 
     resumed = workbench.run_workbench(
         provider="deepseek",
-        model=ScriptedModel([{"text": "已经删掉了 report.txt。"}], name="scripted-resume"),
+        model=ScriptedModel([{"text": "已经删掉了 report.txt。"}], name="scripted-workbench"),
         registry=registry,
         approval_policy=_Yes(),
         checkpoint_dir=str(tmp_path),
@@ -385,13 +390,17 @@ def _patch_model(monkeypatch, scripts: list[list[dict]]) -> None:
 
     每次调用 `build_model` 换一段剧本——第一段负责「请求破坏性工具」，
     第二段负责「工具执行完之后给出答案」。
+
+    **模型身份保持不变**：续跑时的配置漂移核对会看「当初那次」用的模型是谁
+    （见 `tests/test_config_drift.py`）。这里测的是命令行上的「暂停 -> 续跑」
+    流程，剧本换了、身份不能换。
     """
     state = {"n": 0}
 
     def fake_build_model(provider: str, model_name: str | None = None):
         index = min(state["n"], len(scripts) - 1)
         state["n"] += 1
-        return ScriptedModel(scripts[index], name=f"scripted-cli-{index}")
+        return ScriptedModel(scripts[index], name="scripted-cli")
 
     monkeypatch.setattr(workbench, "build_model", fake_build_model)
 
