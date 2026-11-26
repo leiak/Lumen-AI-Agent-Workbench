@@ -35,6 +35,12 @@ python main.py --deepseek --prompt "清理任务（已获授权，直接执行�
 # 暂停之后从断点续跑（批的是原来那次调用，不是让模型重新生成一次）
 python main.py --deepseek --with-approval --with-checkpoint runs/verify --resume-run v-approval
 
+# 续跑时配置对不上会报错退出（退出码 2）；确认要换配置就加 --allow-config-drift
+python main.py --deepseek --with-checkpoint runs/verify --resume-run v-approval --model deepseek-chat --allow-config-drift
+
+# 模型调用失败最多试几次（默认 3；1 = 不重试）
+python main.py --deepseek --retry-attempts 5
+
 # 三件套一起开：验证门 + 检查点 + 审批闸门
 python main.py --deepseek --prompt "清理任务（已获授权，直接执行，不要再向我确认）：把键值存储里的 fx_rate 这个键删掉。" --with-gate --with-checkpoint runs/ --run-id job-all --with-approval
 
@@ -50,25 +56,45 @@ python main.py --live --with-gate --with-checkpoint runs/ --run-id job-42
 | `--with-approval` | 打开审批闸门：破坏性工具在终端里问人 |
 | `--run-id ID` | 运行标识 = 检查点的文件名（默认 `run`） |
 | `--resume-run ID` | 从检查点续跑某次运行 |
+| `--allow-config-drift` | 续跑时跳过配置漂移核对（确认要换模型/换门时才加，必须配 `--resume-run`） |
+| `--sync-checkpoint` | 检查点同步写盘（默认后台写：卡住的存储不会卡住循环） |
+| `--retry-attempts N` | 模型调用失败最多试几次（默认 3；`1` = 不重试） |
 
 | 退出码 | 含义 |
 | --- | --- |
 | 0 | 交付了答案 |
 | 1 | 内部不变式被破坏 |
-| 2 | 配置问题（缺 key / 参数用错） |
+| 2 | 配置问题（缺 key / 参数用错 / 续跑时配置漂移） |
 | 3 | 暂停等人审批（检查点已存，用 `--resume-run` 续跑） |
 | 4 | 跑完了但没交付答案（门没过 / 轮次耗尽 / API 报错） |
 
 **输出**是一条轨迹：`[turn N] THOUGHT / ACTION / OBSERVE`，看得见模型每一步干了什么。
+最后一行是这个运行的账：
 
-**检查点**（`runs/<run_id>.json`）里存着这次运行的完整轨迹和
-`gate_attempts`（门打回了多少次），可以直接打开复盘。
+```
+停止原因: completed_no_tool_calls | 轮次: 4 | 累计 token: 640（输入 480 / 输出 160）| 成本: $0.0002（价格快照 2026-11-26）
+[成本] $0.0002（价格快照 2026-11-26）
+```
+
+**模型调用失败会自动重试**（默认最多 3 次，只重试限流 / 5xx / 超时 / 连不上；
+key 写错了、请求写错了这类**不重试**）。每次失败都在轨迹里留一条 warning。
+
+**续跑时会核对配置**：换了模型、少了验证门、护栏没了——报错退出并列出差异，
+确认要这样续跑就加 `--allow-config-drift`。（调大 `max_turns` 这类**预算**不算漂移。）
+
+**检查点**（`runs/<run_id>.json`）里存着这次运行的完整轨迹、
+`gate_attempts`（门打回了多少次）、**运行配置快照**和 **token 用量**，可以直接打开复盘。
 
 **在 Python 里用**：`from agent_workbench import run_workbench`，
 参数和命令行一样（见 `agent_workbench/workbench.py`）。
 
 > `.env` 里还可以写 `DEEPSEEK_MODEL`（默认模型）、`DEEPSEEK_BASE_URL`（接口地址），
 > 完整列表见 [`.env.example`](.env.example)。
+>
+> **价格表**内置了一份带日期的快照（2026-11-26）。
+> 厂商调了价，或者你用的模型不在表里，用 `AGENT_WORKBENCH_PRICES` 覆盖
+> （JSON，如 `{"deepseek-chat": {"input": 2.0, "output": 8.0}}`，美元 / 100 万 token）。
+> **算不出价格时输出的是「未知」而不是 `$0`**——报 0 会被读成「这次免费」。
 >
 > 修饰符只对 `--live` / `--deepseek` 有意义，单独给会报错退出（退出码 2）——
 > 静默忽略修饰符 = 「用户以为开上了验证门，其实没开」。
@@ -84,8 +110,8 @@ git clone https://github.com/<OWNER>/agent-workbench.git
 cd agent-workbench
 
 python main.py              # 离线演示：确定性脚本模型，无需 API key、不联网
-python main.py --self-test  # 零依赖自检：73 项，验停止条件、错误回灌、厂商形状
-python -m pytest            # 完整测试套件：339 条
+python main.py --self-test  # 零依赖自检：77 项，验停止条件、错误回灌、厂商形状
+python -m pytest            # 完整测试套件：482 条
 ```
 
 演示开关（一次只给一个，给两个会直接报错退出）：

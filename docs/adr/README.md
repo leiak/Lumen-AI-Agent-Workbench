@@ -18,5 +18,9 @@
 | [0009](0009-project-and-package-name.md) | 项目命名与打包 | 已采纳 | 2026-11-25 |
 | [0010](0010-import-dist-and-cli-names.md) | import 名、发行名与命令名的分工 | 已采纳 | 2026-11-25 |
 | [0011](0011-cli-modifiers-for-the-three-piece-set.md) | 三件套的命令行修饰符 | 已采纳 | 2026-11-25 |
+| [0012](0012-checkpoint-stores-run-config.md) | 检查点存下运行配置，续跑时核对漂移 | 已采纳 | 2026-11-26 |
+| [0013](0013-retry-model-calls.md) | 模型调用失败自动重试 | 已采纳 | 2026-11-26 |
+| [0014](0014-background-checkpoint-writes.md) | 检查点写入不阻塞循环 | 已采纳 | 2026-11-26 |
+| [0015](0015-token-and-cost-accounting.md) | token 与成本核算 | 已采纳 | 2026-11-26 |
 
 设计文档：[`../design/2026-11-18-workbench-upgrade-design.md`](../design/2026-11-18-workbench-upgrade-design.md)

@@ -14,6 +14,10 @@
 人在环的审批闸门、交付前的验证门、可中断可续跑的检查点
 （见「八、审批闸门」「九、验证门」「十、检查点与恢复」）。
 
+再往外，循环本身还管着三件**运维上的事**：
+模型调用失败会自动重试（十一）、续跑时会核对配置有没有漂移（十二）、
+每次运行花了多少 token 与多少钱会被算出来（十三）。
+
 | 路径 | 说明 |
 | --- | --- |
 | [`main.py`](../main.py) | 命令行入口（薄壳）。实现都在 `agent_workbench/` 包里 |
@@ -33,14 +37,20 @@
 │   ├── tools.py             #   工具注册表：校验、分发、错误转观察
 │   ├── trajectory.py        #   轨迹记录 + OpenTelemetry span
 │   ├── models.py            #   模型适配器：Anthropic / DeepSeek / 离线脚本
+│   ├── errors.py            #   模型调用失败的错误分类（该重试 / 不该重试）
+│   ├── retry.py             #   重试策略与退避（只重试模型调用）
 │   ├── approval.py          #   人在环审批闸门（破坏性工具先问人）
 │   ├── gates.py             #   验证门（交付前的验收）
 │   ├── checkpoint.py        #   检查点与恢复（中断可续跑）
+│   ├── checkpoint_writer.py #   检查点后台写入（卡住的存储不阻塞循环）
+│   ├── run_config.py        #   运行配置快照与漂移核对
+│   ├── usage.py             #   token 分账与成本核算（内置价格表）
 │   ├── loop.py              #   ReAct 循环、停止条件、轮次预算
 │   ├── skills.py            #   本地 skill 库（markdown → 可调用的工具，可自带 tools.py）
 │   ├── web.py               #   HTTP 抓取 / 汇率获取（harness 层工具，不是 bash）
+│   ├── workbench.py         #   把三件套装到真实模型上（命令行走的真实部署路径）
 │   ├── demo.py              #   示例工具与九个演示
-│   ├── self_test.py         #   73 项自检（假客户端，不需要网络）
+│   ├── self_test.py         #   77 项自检（假客户端，不需要网络）
 │   └── cli.py               #   参数解析与退出码
 ├── tests/                   #   pytest 套件（工作台能力的新增测试）
 ├── skills/                  #   本地技能文件（可自己加）
@@ -51,7 +61,7 @@
 ├── docs/                    #   设计文档与 ADR
 │   ├── README-why.md        #   本文件：为什么这样设计
 │   ├── design/              #   完整设计文档
-│   └── adr/                 #   架构决策记录（10 篇）
+│   └── adr/                 #   架构决策记录（15 篇）
 ├── example-trajectory.txt
 ├── pyproject.toml           #   打包元数据 + pytest/ruff/mypy 配置
 ├── requirements.txt
@@ -76,6 +86,9 @@ messages.py   tools.py          trajectory.py
 （还有：`approval.py` / `gates.py` / `checkpoint.py` 与 `loop.py` 同层——
  `approval.py` 只依赖标准库，`gates.py` 依赖 `trajectory.py`，
  `checkpoint.py` 依赖 `messages.py` 与 `trajectory.py`；三者都**不反向依赖** loop.py）
+（最新的四层：`errors.py` 只依赖标准库；`retry.py` → `errors.py`；
+ `run_config.py` 与 `usage.py` 只依赖标准库；`checkpoint_writer.py` → `checkpoint.py`；
+ `checkpoint.py` → `run_config.py` 与 `usage.py`；`loop.py` 用到上面每一个）
 ```
 
 拆分的唯一目的是**一个文件一件事**，读哪一层就只看哪个文件：
@@ -91,7 +104,7 @@ from agent_workbench import AgentConfig, AnthropicModel, ReActLoop, ToolRegistry
 ```
 
 > 这份实现拆开之前是单个 [`main.py`](../main.py)。拆分只改文件组织，
-> 行为逐条由自检守住（`python main.py --self-test`，73 项）。
+> 行为逐条由自检守住（`python main.py --self-test`，77 项）。
 
 核心实现只依赖标准库。`anthropic`（Anthropic 在线演示）、`openai`（DeepSeek 在线演示）、`opentelemetry`（span 发射）都是可选依赖，装了就用，没装就降级——见 [`requirements.txt`](../requirements.txt)。
 
@@ -163,16 +176,17 @@ python main.py --deepseek
 | `DEEPSEEK_MODEL` | `deepseek-chat` | 模型 ID，`--model` 优先 |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 兼容部署可改成 `https://api.deepseek.com/v1` 或自建网关 |
 | `DEEPSEEK_NO_PROXY` | 关 | 设 `1` 让本客户端绕过系统代理直连（见下方故障排查） |
+| `AGENT_WORKBENCH_PRICES` | 无 | 覆盖内置价格表（JSON，美元 / 100 万 token），见「十三、token 与成本」 |
 
 ### 故障排查
 
 | 现象 | 原因 | 怎么办 |
 | --- | --- | --- |
 | `配置错误：缺少 DeepSeek 凭证` | 没读到 key | 检查环境变量名拼写，或确认 `.env` 就在 [`main.py`](../main.py) **同一目录** |
-| `DeepSeek 拒绝了该 API key（401）` | key 写错 / 失效 / 被撤销 | 复制粘贴时别带空格；去控制台重新生成 |
+| `DeepSeek 拒绝了该 API key（401）` | key 写错 / 失效 / 被撤销 | 复制粘贴时别带空格；去控制台重新生成。**401 不会重试**——重试也还是不对 |
 | `403` | key 无权访问该模型 | 换个模型 ID 试 |
 | `402` / 余额不足 | 账户没充值 | 去平台充值 |
-| `限流（429）` | 频率超限 | 稍后重试 |
+| `限流（429）` | 频率超限 | **会自动重试**（默认最多 3 次，退避 1→2→4 秒）；仍失败就调小并发 |
 | `连不上 DeepSeek（APITimeoutError / ConnectError）` | 网络或代理问题 | 见下一条 |
 | `httpx.ConnectError [WinError 10054]`，但浏览器能打开 | 本机代理（Windows 注册表里的 http/https proxy）在 CONNECT 隧道建立时重置了连接 | 设 `NO_PROXY=api.deepseek.com`（或 `DEEPSEEK_NO_PROXY=1` 让本客户端绕过系统代理） |
 | `请求超时` | 网络慢或 base_url 不对 | 确认 `DEEPSEEK_BASE_URL`；换直连网络试 |
@@ -223,7 +237,7 @@ registry.tool("calculator", "计算一个算术表达式并返回结果。", sch
 
 ### 5. 轨迹记录 `Trajectory`（[`agent_workbench/trajectory.py`](../agent_workbench/trajectory.py)）
 
-记录每个 thought / action / observation / stop，带停止原因、轮次、累计 token；`to_dict()` 可直接落盘。装了 OpenTelemetry 时，额外发出 `invoke_agent` 与 `tool_call` 两个 span（GenAI 语义约定属性）。
+记录每个 thought / action / observation / stop，带停止原因、轮次、累计 token；token 还**分账**记（输入 / 输出 / 缓存命中，见「十三、token 与成本」）；`to_dict()` 可直接落盘。装了 OpenTelemetry 时，额外发出 `invoke_agent` 与 `tool_call` 两个 span（GenAI 语义约定属性）。
 
 ---
 
@@ -883,9 +897,266 @@ if result.stop_reason == "pending_approval":
 
 检查点是辅助设施，不是主链路——它坏了不该让整个任务失败。
 
+### 写入不会卡住循环
+
+上面那条承诺只对「**抛异常**」成立，对「**卡住**」不成立：
+检查点常常是网络后端（对象存储、数据库、远端卷），
+一个后端连不上又不返回时，整条智能体就停在那里，界面上什么动静都没有——
+`_persist` 只在抛异常时记 warning，卡住的时候它没抛，它只是没回来。
+
+所以写入被包进一层 [`BackgroundCheckpointWriter`](../agent_workbench/checkpoint_writer.py)：
+一个 daemon 线程，「最新胜出」（只留最新一份快照，不攒队列），
+`save` 在调用方线程里**同步拍个快照**再入队、立刻返回。
+
+> **为什么快照要拍在调用方线程里**：检查点对象是**就地改**的，
+> 后台线程序列化时可能读到改到一半的状态——
+> 存下来的是一份字段互相矛盾的检查点，而它**读得出来**（形状合法），
+> 于是错误一路带到恢复时才炸。
+
+**三个时刻仍然同步确认落盘**：暂停返回前、运行结束的终态快照之后、恢复结束之后。
+因为命令行在暂停时会打印「检查点已存到 runs/xxx.json」，
+用户可能**马上在另一个进程里续跑**——这句话必须是真的。
+所以它先看文件在不在：不在就明说「没能确认落盘，续跑前请先确认这个文件存在」。
+
+**包装是入口的选择，不是循环的强制**：`run_workbench()`（真实部署路径）默认开，
+`--sync-checkpoint` 可关；直接构造 `ReActLoop` 的库用户**保持同步**——
+自己选 store 的人自己承担那个风险。
+
+代价见 [ADR-0014](adr/0014-background-checkpoint-writes.md)：
+崩溃（`kill -9`）可能丢最后一轮的快照。窗口只在「轮次之间」。
+
 ---
 
-## 十一、完整示例轨迹
+## 十一、模型调用失败会自动重试（默认开，最多 3 次）
+
+一次模型调用失败**不等于**这次运行失败了。
+429（限流了）、5xx（上游抽风）、超时、网络抖——这些**再试一次就好**的事情，
+原来在循环里一律变成终止性的 `api_error`，唯一的复活手段是人工 `resume()`。
+
+现在它们会**自动重试**（[`retry.py`](../agent_workbench/retry.py)）。
+
+### 先得能分出「该不该重试」
+
+适配器翻译出来的异常如果只是 `RuntimeError`，循环就分不出
+401（key 写错了）和 429（限流了）——它们**长得一模一样**：
+
+- 401 重试三次，只是**白烧配额**（每次都会失败）；
+- 429 不重试，就是**白白失败一次**（再等两秒就好了）。
+
+所以先有了一层错误分类（[`errors.py`](../agent_workbench/errors.py)）：
+
+| 异常 | 什么时候 | 重试？ |
+| --- | --- | --- |
+| `ModelAuthError` | 401 / 403 | **不**——key 不对，重试一万次还是不对 |
+| `ModelBadRequestError` | 400 | **不**——请求本身写错了 |
+| `ModelRateLimitError` | 429 | **是** |
+| `ModelServerError` | 5xx | **是** |
+| `ModelConnectionError` | 超时 / 连不上 | **是** |
+
+**不认识的异常一律不重试**（包括裸的 `RuntimeError`）。
+一个「不知道是什么」的异常重试三次，往往只是把同一个故障重复三遍，
+还会让人以为「重试机制有问题」（其实是那个异常根本不该重试）。
+
+### 退避
+
+`1.0 秒 → 2.0 秒 → 4.0 秒`，**封顶 30 秒**，再乘一个 ±20% 的抖动。
+
+- **封顶是必须的**：没有封顶的话第 10 次失败要等 512 秒——
+  比很多部署方的整个超时还长。
+- **抖动也是必须的**：所有客户端同时被限流时，大家一起等同样久再一起冲过去，
+  就是**惊群**。
+
+### 只重试模型调用，从不重试工具
+
+这条是 [ADR-0003](adr/0003-fail-closed-on-approval-and-gates.md) 的铁律，本项目不动它。
+
+区别在于**副作用有没有已经发生**：
+
+- **模型调用**时，**还没有任何工具被执行过**（`add_assistant` 在拿到响应之后才发生）。
+  所以重试模型调用**不会**把任何副作用做两遍。
+- **工具调用**可能已经改了文件、发出了消息。重试它 = 把副作用做两遍。
+
+### 看得见的失败
+
+每一次失败都在轨迹里留一条 warning：
+
+```
+[turn 1] WARN       模型调用失败（第 1/3 次尝试），1.0 秒后重试：ModelRateLimitError: 429
+```
+
+重试成功后再记一条（「模型调用重试成功（第 2 次尝试）」）。
+**静默重试**会让人以为「怎么这次这么快」，
+而真相是「刚才差点失败」——那是值得知道的事。
+
+**重试不消耗轮次**：它发生在同一个 `turn` 内，
+`turns_used` 不会因为重试而多涨——轮次是**逻辑轮**不是**调用次数**。
+
+重试全部失败 → 记 `error` 事件 + `stop_reason = api_error`，
+**与之前完全一致**：仍然是可续跑类，人还可以 `resume()` 再试（ADR-0006）。
+
+命令行上还可以调次数：`--retry-attempts N`（`1` = 不重试，默认 `3`）。
+
+详见 [ADR-0013](adr/0013-retry-model-calls.md)。
+
+---
+
+## 十二、续跑时会核对配置：漂移就报错退出
+
+检查点原本只存轨迹和计数器，**不存「这次运行是怎么配的」**。
+于是 `resume()` 用的是**调用方现在的**配置——
+续跑的可能已经不是原来那次运行（换了模型、换了提示词、门不见了），
+而且**没有任何提示**。看上去一切正常，结果却不是同一次运行的后半段。
+
+现在检查点里存着一份**配置快照**（[`run_config.py`](../agent_workbench/run_config.py)），
+续跑时逐项核对。
+
+### 快照里放什么
+
+| 键 | 是什么 |
+| --- | --- |
+| `model` | 模型 ID |
+| `system_prompt_sha256` | 系统提示词的摘要（sha256 前 16 位） |
+| `gates` | 门签名列表 |
+| `guardrail` | 护栏指纹（`""` = 没配） |
+| `approval_policy` | 有没有审批通道（bool） |
+
+**门是对象，存不进 JSON**（门在 `__init__` 里绑定一次，无法从 JSON 重建），
+所以只能存它的**签名**：类型 + 名字 + 公有属性，
+`CallableGate` 那个判定函数的指纹用「模块 + 限定名 + 字节码摘要」算——
+**跨进程稳定**，不用 `id()` 或内存地址（那玩意儿每次启动都变，存进去等于存噪声）。
+
+**提示词只存摘要**：它可能有几 KB，不适合整份进 JSON；
+摘要足够判断「变了没有」。
+
+### 快照里刻意没有：预算旋钮
+
+`max_turns` / `max_total_tokens` / 门重试次数**不参与核对**。
+
+> **为什么**：ADR-0006 明文把「撞了轮次上限 → 调大 `max_turns` 再 `resume()`」
+> 写成**被采纳的运维路径**，而且有测试守着。把它们纳入漂移拦截
+> = 把一条被 ADR 背书的运维动作变成硬错误。
+
+切分线是：**「这次运行的世界观」漂移 = 报错；
+「这次运行的预算」漂移 = 允许。**
+
+### 漂移是**有方向**的
+
+不是「不一样就报错」，而是「**不比当初更松**才算漂移」：
+
+| 变化 | 判定 |
+| --- | --- |
+| 模型变了 | **漂移** |
+| 提示词变了 | **漂移** |
+| 门少了一个 / 改了一个 | **漂移** |
+| 门多了一个 | 放行（更严） |
+| 护栏没了 | **漂移**（安全降级） |
+| 护栏换了 | **漂移** |
+| 护栏多了 | 放行（更严） |
+| 审批通道没了 | 看有没有挂起的事项（见下） |
+| 审批通道有了 | 放行（更严） |
+
+**为什么不是「一律不等就报错」**：命令行打印的续跑命令**总是**带 `--with-approval`。
+若一律按「不等就报错」，用户从「没开审批」那次运行续跑时会被**自己的续跑命令**拦住——
+那是纯粹的误伤。方向性规则与 fail-closed 同源：**只拦「防线被拆掉」，不拦「防线被加厚」**。
+
+**审批通道是唯一一条「看情况」的**：判据是「这次运行还有没有挂起的审批事项」。
+挂着的，这次调用**一定**停着等人（没人批准就不会执行），通道没了不改变它的命运；
+没挂着的，后续轮次的破坏性调用会**静悄悄地执行**——那才是真的降级，要拦。
+
+### 漂移了会怎样
+
+报错退出（退出码 2），并逐条列出差异：
+
+```
+续跑的配置和当初那次不一致（run_id=job-42）：
+  模型：deepseek-chat → claude-opus-5
+  验证门少了：人民币校验
+确认要这样续跑，就加 --allow-config-drift（或 allow_config_drift=True）。
+```
+
+**确认要换配置，就显式绕过**：`--allow-config-drift` / `allow_config_drift=True`。
+绕过**必须在轨迹里留一条 warning**——绕过是显式的，但不能静默。
+
+**旧检查点（没有快照）不报错**，只记一条 warning：
+「这份检查点没有配置快照，没法核对配置」。
+没有快照 ≠ 坏文件——检查点 schema 是**加法演进**的，新增键一律可选。
+
+详见 [ADR-0012](adr/0012-checkpoint-stores-run-config.md)。
+
+---
+
+## 十三、token 与成本：算得出来就算，算不出来就明说
+
+原来关于 token 只有一行累计数。看不出输入输出各占多少，
+看不出缓存命中了多少，更看不出**这次运行花了多少钱**。
+
+而 `max_total_tokens` 是一个**真的熔断器**（ADR-0006）：撞上限就停。
+一个只给总数的熔断器，没法回答「为什么这次跑得比上次贵」。
+
+所以现在有 [`usage.py`](../agent_workbench/usage.py)：token **分账**记，
+金额**按内置价格表**算。
+
+### 输入 / 输出 / 缓存命中，各记各的
+
+两个厂商的报法不一样：
+
+- **Anthropic** 的 `usage.input_tokens` **不含**缓存读取（`cache_read_input_tokens` 是单独的）；
+- **DeepSeek** 的 `prompt_tokens` **含**缓存命中（`prompt_cache_hit_tokens` 是单独的）。
+
+**归一化在适配器里做**——只有适配器知道厂商的形状，
+循环拿到的永远是同一套口径。
+
+**缓存命中必须单独一档**：DeepSeek 命中缓存的输入是 $0.003、未命中是 $0.15——
+**差 50 倍**。一个开了自动缓存的运行，不区分命中与未命中，
+算出来的钱能差一个数量级。而这恰恰是**最该被看见**的成本优化。
+
+### 按模型分账
+
+价格是按模型算的。续跑时换了模型（只有显式绕过漂移核对才可能），
+两段的 token 不能混进同一笔账——拿 A 的价算 B 的 token 是错的。
+
+### 算不出金额时是「未知」，不是「$0」
+
+**报 0 是在撒谎**：人看到「成本 $0.0000」以为这次跑免费，
+于是**照着这个错误结论**决定要不要放量、要不要加缓存。
+真相是「这个模型的价格表里没有它」。
+
+所以算不出来时 `cost_usd` 是 `None`，输出写成
+「成本: 未知（模型 X 不在价格表里）」，并告诉你怎么才能算出来
+（用 `AGENT_WORKBENCH_PRICES` 覆盖价格表）。
+**token 数照样记**——钱算不出来，消耗是实打实的。
+
+### 价格表是一份**带日期的快照**
+
+内置表（快照 2026-11-26，美元 / 100 万 token）覆盖 Anthropic 与 DeepSeek 的常用模型。
+每条价格带 `as_of`（快照日期）与 `source`（厂商定价页）——
+厂商随时会调价，所以**这不是承诺**。
+
+**峰谷价按时刻挑**：DeepSeek 的高峰时段（UTC 工作日 01:00–04:00、06:00–10:00）
+价格是闲时的**两倍**。写死一个数，一半时间是错的。
+公共假日不查（按工作日算，也就是按高峰价算）——**偏保守，宁可高估**。
+
+**认得出来的名字**：退役的别名（`deepseek-chat` / `deepseek-reasoner` 按现在的
+`deepseek-flash` 算）、带日期的模型 id（`claude-opus-5-20260101`）都认得出来——
+**最长前缀匹配**，所以 `claude-opus-5-5` 不会被当成 `claude-opus-5`（差 2 倍价钱）。
+
+**覆盖内置表**：`AGENT_WORKBENCH_PRICES` 环境变量，JSON，如
+`{"deepseek-chat": {"input": 2.0, "output": 8.0}}`。
+覆盖是**整个条目**替换（一套平价，不再分峰谷）。
+**写坏了会被说出来**，不静默忽略。
+
+### 金额**不存进检查点**，只存 token
+
+价格会变而 token 不会。检查点里存的是 token，
+金额是**报出来的时候按当前价格表算**的。
+所以同一份检查点在不同日期算出的金额可能不同：
+那是「按今天的价格算这次运行的 token 花费」，**不是账单**。
+
+详见 [ADR-0015](adr/0015-token-and-cost-accounting.md)。
+
+---
+
+## 十四、完整示例轨迹
 
 以下是 `python main.py --fetch` 的**完整输出**（本地假官网，脚本化模型），
 逐轮展示 thought → action → observation。原始输出见 [`example-trajectory.txt`](../example-trajectory.txt)。
@@ -922,10 +1193,15 @@ if result.stop_reason == "pending_approval":
 [turn 4] THOUGHT    100 美元按官网牌价 6.6621 约合 666.21 元人民币（此处是本地假官网；真实运行时答案里会写明来源名、取的哪一列、以及牌价时间）。
 [turn 4] STOP       原因=completed_no_tool_calls
 
-停止原因: completed_no_tool_calls | 轮次: 4 | 累计 token: 640
+停止原因: completed_no_tool_calls | 轮次: 4 | 累计 token: 640（输入 480 / 输出 160）| 成本: 未知（模型 scripted-fetch 不在价格表里）
 ```
 
-这条轨迹一次性展示了六件事：
+> **上面这段里工具返回的尖括号是原样写的**，
+> 而 [`example-trajectory.txt`](../example-trajectory.txt) 里是 HTML 转义过的
+> （`&lt;` / `&quot;`）——工具返回的内容里的尖括号、引号**全部被中和**，
+> 这是「不可信内容不进指令位」的一层（见「五、信任边界」）。
+
+这条轨迹一次性展示了七件事：
 
 1. **模型自己选了 skill**：第 1 轮就调用了 `skill("fx-conversion")`——因为工具描述里带着技能清单，模型知道有这么个技能可用。
 2. **skill 是懒加载的**：清单在描述里，正文到被调用时才读出来；没被调用的 `sql-review` 一个 token 都没占。
@@ -933,6 +1209,7 @@ if result.stop_reason == "pending_approval":
 4. **抓取的是官网结构的数据**：`rate` 从牌价表格里解析出来，`as_of` 是页面上的发布时间，`row` 把整行都带回来了。
 5. **两种信任级别并排出现**：skill 正文是 `trust="trusted"`，抓回来的内容是 `trust="untrusted"`——模型看得见区别。
 6. **口径没被弄丢**：`column: 现汇买入价` 和整行牌价一起返回，模型才能说清「这是银行买入价，含点差」。
+7. **算不出钱就明说**：脚本化模型 `scripted-fetch` 不在价格表里，于是写「成本: 未知」而不是 `$0`——报 0 会被读成「这次免费」（见「十三、token 与成本」）。
 
 > **关于「真实 API 运行」**：这份轨迹用的是脚本化模型 + 本地假官网页面，所以**不依赖 API key、不依赖外网**，
 > 随时可以复现（`python main.py --fetch`）。同一个 skill 在真实环境下的取值由
@@ -945,9 +1222,9 @@ if result.stop_reason == "pending_approval":
 
 ---
 
-## 十二、自检覆盖了什么
+## 十五、自检覆盖了什么
 
-`python main.py --self-test` 断言 73 项，包括：
+`python main.py --self-test` 断言 77 项，包括：
 
 - 主停止条件、显式 `finish` 动作、轮次上限、token 上限、模型拒答各自独立触发；
 - 未知工具 / 参数类型错 / 缺必填字段 / 工具内部异常，全部变成**非空**的错误观察，且不冒泡到循环；
@@ -973,11 +1250,15 @@ if result.stop_reason == "pending_approval":
   口径是「现汇买入价」、时间是 `2026/11/14`；指定列时能换成别的口径；
 - 模型收到的工具结果确实带 `trust="untrusted"` 标记（而不是裸输出）；
 - 轮次预算常量为 10 / 200 / 400。
+- **可重试的失败会重试并成功**（限流、5xx、超时这类）；
+- **不可重试的失败只试一次**（key 写错了、请求写错了这类）；
+- **检查点里存着运行配置快照**（模型、提示词摘要、门、护栏、审批通道）；
+- **token 分账与金额都算得出来**（输入 / 输出 / 缓存命中各记各的，金额按内置价格表算）。
 - **工作台能力**（`tests/` 里的 pytest 套件，不依赖网络）：审批的三条路径、验证门的通过/不通过/崩溃、检查点的存取与恢复、既有核心路径的回归。
 
 ---
 
-## 十三、硬性禁止与本实现的对应
+## 十六、硬性禁止与本实现的对应
 
 | 禁止 | 本实现 |
 | --- | --- |
@@ -995,15 +1276,15 @@ if result.stop_reason == "pending_approval":
 
 ---
 
-## 十四、工程化
+## 十七、工程化
 
 | 东西 | 位置 | 说明 |
 | --- | --- | --- |
 | 打包 | [`pyproject.toml`](../pyproject.toml) | `pip install -e ".[dev]"`；**核心依赖为空**，仍是纯标准库 |
 | 测试 | `tests/` | pytest 套件：`python -m pytest` |
-| 零依赖自检 | [`agent_workbench/self_test.py`](../agent_workbench/self_test.py) | `python main.py --self-test`，73 项，**不需要装任何东西** |
+| 零依赖自检 | [`agent_workbench/self_test.py`](../agent_workbench/self_test.py) | `python main.py --self-test`，77 项，**不需要装任何东西** |
 | 静态检查 | `ruff` / `mypy` | 配置在 [`pyproject.toml`](../pyproject.toml)；CI 跑 ruff + mypy + pytest + 自检 |
-| 设计决策 | [`docs/adr/`](adr/) | **10 篇** ADR（索引见 [`docs/adr/README.md`](adr/README.md)）：策略注入、审批默认不拦截、fail-closed、自检与 pytest 并存、轮次中途恢复、终态 vs 可重试的停止原因、审批是运行状态而非可重算、检查点的信任级别、项目与包名、import 名与发行名的分工 |
+| 设计决策 | [`docs/adr/`](adr/) | **15 篇** ADR（索引见 [`docs/adr/README.md`](adr/README.md)）：策略注入、审批默认不拦截、fail-closed、自检与 pytest 并存、轮次中途恢复、终态 vs 可重试的停止原因、审批是运行状态而非可重算、检查点的信任级别、项目与包名、import 名与发行名的分工、配置快照与漂移核对、模型调用重试、检查点后台写入、token 与成本核算 |
 | 设计文档 | [`docs/design/`](design/) | 完整设计文档 |
 
 > **为什么不把自检迁进 pytest？** 自检是「拿到代码就能验证」的入口，
@@ -1012,9 +1293,10 @@ if result.stop_reason == "pending_approval":
 
 ---
 
-## 十五、接下来阅读
+## 十八、接下来阅读
 
 - **想知道一次运行怎么被暂停、恢复、验收** → 「八、审批闸门」「九、验证门」「十、检查点与恢复」这三节，以及 [`docs/design/`](design/) 里的完整设计。
+- **想知道这次运行花了多少钱、续跑会不会跑偏** → 「十一、模型调用失败会自动重试」「十二、续跑时会核对配置」「十三、token 与成本」这三节。
 - **任务很长、需要先规划再执行** → 规划式方法（ReWOO 一类）。ReAct 是一步一步现想现做；步骤多且依赖清晰时，先出计划再批量执行更省 token。
 - **同类任务重复出现** → 自我反思与经验沉淀（Reflexion 一类）。把失败教训沉淀成可复用的记忆，而不是每次重犯。
 - **工具会接触不可信内容**（网页、邮件、用户上传的文档、他人仓库） → 提示注入防御。本项目只做了「标注 + 护栏 + 停止」这层最小防护；抓取层（`web.py`）已经把「网页内容 = 不可信数据」这条落到代码上。
