@@ -439,14 +439,23 @@ class Usage:
         return " / ".join(parts)
 
     def cost_text(self) -> str:
-        """金额。算不出来就说算不出来（**不报 0**）。"""
+        """金额（带「成本: 」标签）。算不出来就说算不出来（**不报 0**）。"""
+        return f"成本: {self.amount_text()}"
+
+    def amount_text(self) -> str:
+        """金额本身，**不带标签**。
+
+        轨迹那一行自带上下文（`| 成本: $0.0016`），
+        而命令行那一行自带 `[成本]` 前缀——
+        两处都带标签会变成「[成本] 成本: $0.0016」。
+        """
         cost = self.cost_usd
         if cost is None:
             unknown = "、".join(self.unpriced_models) or "（未知）"
-            return f"成本: 未知（模型 {unknown} 不在价格表里）"
+            return f"未知（模型 {unknown} 不在价格表里）"
         as_of = self.price_as_of
         suffix = f"（价格快照 {as_of}）" if as_of else ""
-        return f"成本: ${cost:.4f}{suffix}"
+        return f"${cost:.4f}{suffix}"
 
     @property
     def price_as_of(self) -> str:

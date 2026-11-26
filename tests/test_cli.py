@@ -17,6 +17,7 @@ import pytest
 
 from agent_workbench import cli, workbench
 from agent_workbench.demo import DemoInvariantError
+from agent_workbench.errors import ModelRateLimitError
 from agent_workbench.models import ScriptedModel
 
 
@@ -192,3 +193,52 @@ def test_the_retry_count_is_shown_in_the_run_notes(monkeypatch, capsys):
     assert cli.main(["--deepseek", "--retry-attempts", "5"]) == 0
     out = capsys.readouterr().out
     assert "最多试 5 次" in out
+
+
+# ---------------------------------------------------------------------------
+# 模型调用失败
+# ---------------------------------------------------------------------------
+
+
+class _FailingModel(ScriptedModel):
+    """每次调用都失败的模型。"""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__([{"text": "用不到"}], name="failing")
+        self._error = error
+
+    def complete(self, request):  # type: ignore[override]
+        raise self._error
+
+
+def test_the_api_error_says_what_the_last_failure_was(monkeypatch, capsys):
+    """「api_error」不告诉人是谁在失败——把最后一次失败的原因印出来。
+
+    异常文本原本只进了轨迹，命令行上根本看不到。
+    """
+    monkeypatch.setattr(
+        workbench,
+        "build_model",
+        lambda provider, model_name=None: _FailingModel(
+            ModelRateLimitError("429 被限流了")
+        ),
+    )
+    # `--retry-attempts 1`：不重试，免得自检真的等退避。
+    assert cli.main(["--deepseek", "--retry-attempts", "1"]) == 4
+
+    out = capsys.readouterr().out
+    assert "api_error" in out
+    assert "429 被限流了" in out, "要把最后一次失败的原因说出来"
+
+
+def test_a_model_failure_is_not_reported_as_a_config_error(monkeypatch, capsys):
+    """「模型调用失败」不是配置问题——说成「配置错误」会把人引向 `.env`。"""
+    monkeypatch.setattr(cli, "_run_online", _raise_model_error)
+    assert cli.main(["--deepseek"]) == 4
+    err = capsys.readouterr().err
+    assert "模型调用失败" in err
+    assert "配置错误" not in err
+
+
+def _raise_model_error(args):
+    raise ModelRateLimitError("429 被限流了")

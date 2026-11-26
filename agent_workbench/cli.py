@@ -52,7 +52,8 @@ from .demo import (
     demo_resume,
     demo_skill,
 )
-from .loop import STOP_COMPLETED, STOP_FINISH, STOP_PENDING_APPROVAL
+from .errors import ModelError
+from .loop import STOP_API_ERROR, STOP_COMPLETED, STOP_FINISH, STOP_PENDING_APPROVAL
 from .run_config import ConfigDriftError
 from .self_test import self_test
 from .usage import PRICE_ENV_VAR, price_override_problem
@@ -209,8 +210,25 @@ def _run_exit_code(
         else:
             print("[暂停] 这次没开检查点——加 --with-checkpoint 才续得上")
         return 3
+    if reason == STOP_API_ERROR:
+        # 把**最后一次失败的原因**印出来：异常文本只进了轨迹，
+        # 命令行上原本根本看不到——用户只知道「api_error」，
+        # 不知道是限流了、key 不对，还是网络断了。
+        last = _last_error_text(result.trajectory)
+        print(f"\n[未交付] 停止原因：{reason}")
+        if last:
+            print(f"        最后一次失败：{last}")
+        return 4
     print(f"\n[未交付] 停止原因：{reason}")
     return 4
+
+
+def _last_error_text(trajectory) -> str:
+    """轨迹里最后一条 `error` 事件的文本（没有就空串）。"""
+    for event in reversed(getattr(trajectory, "events", []) or []):
+        if event.kind == "error":
+            return event.text
+    return ""
 
 
 def _run_online(args: argparse.Namespace) -> int:
@@ -268,7 +286,7 @@ def _print_cost(result) -> None:
     而真相是「这个模型的价格表里没有它」（见 ADR-0015）。
     """
     usage = result.usage
-    print(f"[成本] {usage.cost_text()}")
+    print(f"[成本] {usage.amount_text()}")
     problem = price_override_problem()
     if problem is not None:
         # 覆盖写坏了却没人吭声 = 用户以为自己按自定义价算的。
@@ -412,6 +430,12 @@ def main(argv: list[str] | None = None) -> int:
         # 单独一个分支：它自带该怎么做的说明（绕过开关）。
         print(f"配置不一致：{exc}", file=sys.stderr)
         return 2
+    except ModelError as exc:
+        # 「模型调用失败」**不是**配置问题。
+        # 说成「配置错误」会把人引向 `.env`，而真正该看的是配额、
+        # 网络还是上游服务（key 不对的那部分文案里已经说了）。
+        print(f"模型调用失败：{exc}", file=sys.stderr)
+        return 4
     except RuntimeError as exc:
         # 缺凭证/缺依赖这类配置问题，给一行清楚的提示，而不是一屏 traceback
         print(f"配置错误：{exc}", file=sys.stderr)
