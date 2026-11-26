@@ -30,6 +30,7 @@ from .config import DEFAULT_MODEL, SYSTEM_PROMPT
 from .gates import Gate, GateVerdict, format_gate_feedback, run_gates
 from .messages import ROLE_ASSISTANT, ROLE_TOOL, MessageBuffer, ToolCall, ToolResult
 from .models import Model, ModelRequest
+from .retry import RetryPolicy, call_with_retry
 from .tools import ToolRegistry
 from .trajectory import Telemetry, Trajectory
 
@@ -229,6 +230,15 @@ class AgentConfig:
     gates: Sequence[Gate] = ()
     gate_max_retries: int = 3
     run_id: str = "run"
+    # 模型调用失败时的重试策略。**默认开，最多试 3 次**（见 ADR-0013）。
+    #
+    # `max_attempts` 是**总尝试次数**（第一次算第 1 次）：3 = 最多试 3 次。
+    # 只重试「认得出来、且值得重试」的失败：429 / 5xx / 超时 / 连不上。
+    # 401（key 写错了）、400（请求不合法）、以及一切认不出来的异常
+    # **一律不重试**——重试它们只是把同一个故障重复几遍。
+    #
+    # **重试不消耗轮次**：重试发生在同一轮里（`turns_used` 在调用前就加过了）。
+    model_retry: RetryPolicy = RetryPolicy()
 
     def __setattr__(self, name: str, value: Any) -> None:
         """每次给 `gates` 赋值，都把它**物化**成一份 tuple——**配置自己持有**。
@@ -2074,6 +2084,29 @@ class ReActLoop:
 
         return self._attach_checkpoint(self._drive(), cp)
 
+    def _on_model_retry(
+        self, attempt: int, exc: BaseException, delay: float
+    ) -> None:
+        """一次模型调用失败、准备重试 -> 记一条 warning。
+
+        **失败必须看得见**：重试要是放在适配器里（模型自己重试几次再报错），
+        这几次失败一个都不留痕——运维只看到「这次跑成了」，
+        不知道中间烧掉了两次配额，还以为是网络自己好了。
+
+        记成 `warning` 而不是 `error`：`error` 在轨迹里会被渲染成
+        「兜底分支」的 `WARN  ERROR  text`，读起来像出了事；
+        而这里的失败**已经被处理了**（等一会儿还会再试）。
+        """
+        total = max(1, self.config.model_retry.max_attempts)
+        self.trajectory.record(
+            self.trajectory.turns_used,
+            "warning",
+            text=(
+                f"模型调用失败（第 {attempt}/{total} 次尝试），"
+                f"{delay:.1f} 秒后重试：{type(exc).__name__}: {exc}"
+            ),
+        )
+
     def _drive(self) -> AgentResult:
         """主循环。恢复时从这里继续——轮次从已有进度接着数。"""
         cfg = self.config
@@ -2095,12 +2128,27 @@ class ReActLoop:
                     tools=tool_specs,
                 )
                 try:
-                    response = self.model.complete(request)
+                    response = call_with_retry(
+                        lambda: self.model.complete(request),
+                        policy=cfg.model_retry,
+                        on_retry=self._on_model_retry,
+                    )
                 except Exception as exc:  # noqa: BLE001
+                    # 重试耗尽 -> **与今天完全一致**：记一条 error，
+                    # 停止原因 api_error（可续跑类，ADR-0006）。
+                    # 分类一个字都没变——变的只是「试了几次」。
                     self.trajectory.record(turn, "error", text=f"{type(exc).__name__}: {exc}")
                     self.trajectory.stop_reason = STOP_API_ERROR
                     self.trajectory.record(turn, "stop", text=STOP_API_ERROR)
                     return AgentResult("", STOP_API_ERROR, self.trajectory, self.buffer)
+
+                if self.trajectory.stop_reason == STOP_API_ERROR:
+                    # 模型又说话了 -> 恢复带来的那条 api_error **过期了**。
+                    # 留着它 = 轨迹里同时挂着「上次失败了」和「这次在跑」，
+                    # 而最后打印的停止原因会拿它当结论。
+                    # （只有 api_error 需要清：其它恢复来的原因在循环收尾时
+                    # 本来就会被新的原因覆盖。）
+                    self.trajectory.stop_reason = None
 
                 self.trajectory.total_tokens += response.input_tokens + response.output_tokens
                 if response.thinking:
