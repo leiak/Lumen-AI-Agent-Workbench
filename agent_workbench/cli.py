@@ -22,6 +22,7 @@
   --run-id ID             运行标识（检查点的文件名，默认 run）
   --resume-run ID         从检查点续跑某次运行
   --allow-config-drift    续跑时跳过配置漂移核对（确认要换配置时才加）
+  --sync-checkpoint       检查点同步写盘（默认后台写，不阻塞循环）
 
 修饰符**只给真实模型运行时**才有意义；单独给会报错退出（退出码 2），
 不静默忽略——静默忽略就是「用户以为开上了验证门，其实没有」。
@@ -79,6 +80,7 @@ def _modifier_problem(args: argparse.Namespace) -> str | None:
             ("--run-id", args.run_id is not None),
             ("--resume-run", args.resume_run is not None),
             ("--allow-config-drift", bool(getattr(args, "allow_config_drift", False))),
+            ("--sync-checkpoint", bool(getattr(args, "sync_checkpoint", False))),
         )
         if given
     ]
@@ -173,10 +175,15 @@ def _run_exit_code(
             else (args.run_id or "run")
         )
         if checkpoint_dir:
-            print(
-                f"[暂停] 检查点已存到 "
-                f"{os.path.join(checkpoint_dir, run_id + '.json')}"
-            )
+            path = os.path.join(checkpoint_dir, run_id + ".json")
+            # **先看文件在不在**：后台写入 + 等待超时都可能让「存好了」变成谎话。
+            # 印一句「已存到」而文件其实没落盘，人照着续跑命令跑一遍才发现——
+            # 那时候已经晚了（检查点里没有挂起事项，人批过的批准也丢了）。
+            if os.path.isfile(path):
+                print(f"[暂停] 检查点已存到 {path}")
+            else:
+                print(f"[暂停] 检查点**没能确认落盘**：{path}")
+                print("       写入超时或失败了。续跑前请先确认这个文件存在。")
             print("[暂停] 批完之后这样续跑：")
             print("  " + _resume_command(args, checkpoint_dir, run_id))
             if policy is not None and not policy.can_ask():
@@ -234,6 +241,7 @@ def _run_online(args: argparse.Namespace) -> int:
         run_id=run_id,
         resume_run=args.resume_run,
         allow_config_drift=bool(getattr(args, "allow_config_drift", False)),
+        background_checkpoint=not bool(getattr(args, "sync_checkpoint", False)),
     )
     print(result.trajectory.render())
     print("\n最终答案:", result.answer)
@@ -313,6 +321,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-config-drift",
         action="store_true",
         help="续跑时跳过配置漂移核对（确认要换模型/换门时才加，必须配 --resume-run）",
+    )
+    parser.add_argument(
+        "--sync-checkpoint",
+        action="store_true",
+        help="检查点同步写盘（默认后台写：卡住的存储不会卡住循环）",
     )
     return parser
 

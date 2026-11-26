@@ -17,7 +17,8 @@ import pytest
 
 from agent_workbench import cli, workbench
 from agent_workbench.approval import ApprovalDecision, ApprovalRequest
-from agent_workbench.checkpoint import Checkpoint
+from agent_workbench.checkpoint import Checkpoint, FileCheckpointStore
+from agent_workbench.checkpoint_writer import BackgroundCheckpointWriter
 from agent_workbench.loop import (
     STOP_COMPLETED,
     STOP_GATE_FAILED,
@@ -467,3 +468,66 @@ def test_cli_resumes_and_finishes_when_the_terminal_approves(monkeypatch, tmp_pa
     )
     out = capsys.readouterr().out
     assert "已经删掉了 fx_rate" in out, "批准之后模型得真给出答案"
+
+
+# ---------------------------------------------------------------------------
+# 装配：后台写入
+# ---------------------------------------------------------------------------
+
+
+def _spy_on_loops(monkeypatch) -> list:
+    """装一个会记账的循环——看入口到底把什么交给了循环。"""
+    created: list = []
+    original = workbench.ReActLoop
+
+    class _Spy(original):  # type: ignore[misc, valid-type]
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(workbench, "ReActLoop", _Spy)
+    return created
+
+
+def test_run_workbench_writes_in_the_background_by_default(monkeypatch, tmp_path):
+    """入口默认开后台写入——命令行走的是真实部署路径。
+
+    卡住的存储不该卡住整个循环（见 `checkpoint_writer.py`）。
+    """
+    created = _spy_on_loops(monkeypatch)
+    workbench.run_workbench(
+        provider="deepseek",
+        model=ScriptedModel([{"text": "好了"}], name="scripted-bg"),
+        checkpoint_dir=str(tmp_path),
+    )
+
+    assert created, "应该造出过循环"
+    assert isinstance(created[0].config.checkpoint_store, BackgroundCheckpointWriter)
+
+
+def test_the_background_writer_can_be_turned_off(monkeypatch, tmp_path):
+    """`--sync-checkpoint` / `background_checkpoint=False` -> 回到同步落盘。"""
+    created = _spy_on_loops(monkeypatch)
+    workbench.run_workbench(
+        provider="deepseek",
+        model=ScriptedModel([{"text": "好了"}], name="scripted-sync"),
+        checkpoint_dir=str(tmp_path),
+        background_checkpoint=False,
+    )
+
+    store = created[0].config.checkpoint_store
+    assert isinstance(store, FileCheckpointStore)
+    assert not isinstance(store, BackgroundCheckpointWriter)
+
+
+def test_the_checkpoint_still_lands_on_disk_with_the_background_writer(tmp_path):
+    """后台写入**也要真的落盘**——「检查点已存到」这句话得是真的。"""
+    result = workbench.run_workbench(
+        provider="deepseek",
+        model=ScriptedModel([{"text": "好了"}], name="scripted-bg"),
+        checkpoint_dir=str(tmp_path),
+        run_id="job-bg",
+    )
+
+    assert result.stop_reason == STOP_COMPLETED
+    assert (tmp_path / "job-bg.json").is_file()

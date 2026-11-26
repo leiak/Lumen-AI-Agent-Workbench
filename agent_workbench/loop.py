@@ -223,7 +223,15 @@ class AgentConfig:
     # 而且运维**看不到任何 warning**：`_persist` 只在**抛异常**时记 warning，
     # 卡住的时候什么都不记（它没抛，它只是没回来）。
     # 部署方要保证 store 不会永久阻塞。
+    #
+    # **想让写入不阻塞循环**，把 store 包一层 `BackgroundCheckpointWriter`
+    # 就行（见 `checkpoint_writer.py`）。包上之后，暂停与运行结束会
+    # **同步等**写盘落地（上限 `checkpoint_flush_timeout` 秒）——
+    # 「检查点已存到」这句话必须是真的。
     checkpoint_store: CheckpointStore | None = None
+    # 收尾（暂停 / 运行结束 / 恢复结束）时等写盘落地的上限（秒）。
+    # 超时就记一条 warning，并如实告诉调用方「没能确认落盘」。
+    checkpoint_flush_timeout: float = 5.0
     # 交付前的验证门：全部通过才算完成。
     # **`gates` 在每一次赋值时都被物化成 tuple**（机制见 `__setattr__`）——
     # 物化点必须覆盖**每一次**赋值，而不只是构造期：
@@ -1619,6 +1627,64 @@ class ReActLoop:
                 "warning",
                 text=f"检查点写入失败：{type(exc).__name__}: {exc}",
             )
+            return
+        # **后台写入的失败不会冒泡**（它在后台线程里发生）：
+        # 存储把错误攒着，循环这里取走，记成一条 warning。
+        # 「失败要看得见」这条规矩对后台写入同样成立。
+        self._drain_checkpoint_errors()
+
+    def _drain_checkpoint_errors(self) -> None:
+        """把存储攒下的写入错误取走，记成 warning。
+
+        **后台写入的错误是在 flush 之后才看得见的**：
+        `save()` 排队时什么都没发生，错误是后台线程写的时候才产生的。
+        所以这里既在存完之后取一次，也在 flush 之后再取一次
+        （取走就清空，不会重复报）。
+        """
+        store = self.config.checkpoint_store
+        drain = getattr(store, "drain_errors", None)
+        if drain is None:
+            return
+        for exc in drain():
+            self.trajectory.record(
+                self.trajectory.turns_used,
+                "warning",
+                text=f"检查点写入失败：{type(exc).__name__}: {exc}",
+            )
+
+    def _flush_checkpoint(self) -> bool:
+        """等后台写入把检查点真的写下去。
+
+        **同步的存储没有 `flush`**——那它早就写完了，直接返回 True。
+
+        返回 False = 超时了，没写出去。调用方要**如实说**
+        （「没能确认落盘」），不能嘴上说存好了。
+        """
+        store = self.config.checkpoint_store
+        flush = getattr(store, "flush", None)
+        if flush is None:
+            return True
+        try:
+            ok = bool(flush(self.config.checkpoint_flush_timeout))
+        except Exception as exc:  # noqa: BLE001 - 收尾失败不该带崩运行
+            self.trajectory.record(
+                self.trajectory.turns_used,
+                "warning",
+                text=f"检查点落盘确认失败：{type(exc).__name__}: {exc}",
+            )
+            return False
+        # 写完了，错误也就看得见了（后台写入的失败不会冒泡）。
+        self._drain_checkpoint_errors()
+        if not ok:
+            self.trajectory.record(
+                self.trajectory.turns_used,
+                "warning",
+                text=(
+                    f"检查点没能确认落盘：等待写盘超过 "
+                    f"{self.config.checkpoint_flush_timeout} 秒"
+                ),
+            )
+        return ok
 
     def _save_checkpoint(
         self,
@@ -1762,6 +1828,9 @@ class ReActLoop:
         if decided:
             pending["decided"] = self._decided_payload(decided)
         cp = self._save_checkpoint(pending_approval=pending, cp=cp)
+        # **暂停必须真的落盘**：人可能马上在另一个进程里续跑，
+        # 而命令行会印一句「检查点已存到 …」。印了却没写出去 = 说谎。
+        self._flush_checkpoint()
         self.trajectory.stop_reason = STOP_PENDING_APPROVAL
         self.trajectory.record(
             request.turn,
@@ -1809,6 +1878,8 @@ class ReActLoop:
         # 落盘：**按 cp.run_id**（恢复期间有效的 run_id），不是 config.run_id。
         # 否则存储里留着一份陈旧状态，运维按 cp.run_id 取到的不是当前那份。
         self._persist(cp)
+        # 恢复结束 = 这次续跑的结果定下来了 -> 确认它真的写下去了。
+        self._flush_checkpoint()
         result.checkpoint = cp
         return result
 
@@ -1871,6 +1942,9 @@ class ReActLoop:
             #
             # 所以这里的规则是：**已经有检查点，就不覆盖它。**
             result.checkpoint = self._save_checkpoint()
+        # 运行结束 = 这次运行的结果定下来了 -> 确认它真的写下去了。
+        # （后台写入时，「跑完了」和「存好了」是两件事。）
+        self._flush_checkpoint()
         return result
 
     def _scan_buffer(self) -> tuple[set[str], set[str], list[str]]:

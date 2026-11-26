@@ -24,6 +24,7 @@ from typing import Any, TextIO
 
 from .approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from .checkpoint import FileCheckpointStore
+from .checkpoint_writer import BackgroundCheckpointWriter
 from .config import DEFAULT_MODEL, load_dotenv
 from .gates import RegexGate
 from .loop import (
@@ -300,6 +301,7 @@ def run_workbench(
     registry: ToolRegistry | None = None,
     model: Model | None = None,
     allow_config_drift: bool = False,
+    background_checkpoint: bool = True,
 ) -> AgentResult:
     """跑一次运行，三件套按需接上。
 
@@ -312,7 +314,8 @@ def run_workbench(
       * `run_id` —— 本次运行的标识（检查点的文件名）；
       * `resume_run` —— 续跑哪一次运行（从 `checkpoint_dir` 里读）；
       * `registry` / `model` —— 换掉示例工具 / 模型（测试与自定义用）；
-      * `allow_config_drift` —— 续跑时**跳过**配置漂移核对（默认不跳）。
+      * `allow_config_drift` —— 续跑时**跳过**配置漂移核对（默认不跳）；
+      * `background_checkpoint` —— 检查点**后台写入**（默认开）。
 
     **续跑时不传 `approval`**：`resume()` 会**重新问一次策略**。
     人先前给过的批准不可再推导，但策略问得出「这次批不批」——
@@ -321,6 +324,11 @@ def run_workbench(
     **续跑时配置对不上会报错**（`ConfigDriftError`）：
     换了模型、门不见了、护栏没了——那不是同一次运行的后半段。
     确认要那样续跑，就把 `allow_config_drift=True` 传进来。
+
+    **后台写入**（`background_checkpoint=True`）：写盘放到后台线程，
+    卡住的存储不会卡住整个循环（见 `checkpoint_writer.py`）。
+    暂停与运行结束时仍然**同步确认落盘**——
+    「检查点已存到」这句话必须是真的。
     """
     load_dotenv()
 
@@ -345,18 +353,33 @@ def run_workbench(
         run_id=run_id,
         allow_config_drift=allow_config_drift,
     )
+    # **后台写入是入口的选择，不是循环的强制**：
+    # 库用户直接构造 `ReActLoop` 时保持同步（他们自己选 store，
+    # 也就自己承担那个风险）。命令行走的是真实部署路径 -> 默认开。
+    writer: BackgroundCheckpointWriter | None = None
+    if store is not None and background_checkpoint:
+        writer = BackgroundCheckpointWriter(
+            store, flush_timeout=config.checkpoint_flush_timeout
+        )
+        config.checkpoint_store = writer
     loop = ReActLoop(model=model, registry=registry, config=config)
 
-    if resume_run:
-        if store is None:
-            raise RuntimeError("续跑需要检查点目录：请给 --with-checkpoint DIR")
-        cp = store.load(resume_run)
-        if cp is None:
-            raise RuntimeError(
-                f"找不到运行 {resume_run!r} 的检查点（目录 {checkpoint_dir}）"
-            )
-        return loop.resume(cp, allow_config_drift=allow_config_drift)
-    return loop.run(task)
+    try:
+        if resume_run:
+            if store is None:
+                raise RuntimeError("续跑需要检查点目录：请给 --with-checkpoint DIR")
+            # 读之前先等后台写完——读到「上一份」会让续跑接着旧状态跑。
+            cp = (writer or store).load(resume_run)
+            if cp is None:
+                raise RuntimeError(
+                    f"找不到运行 {resume_run!r} 的检查点（目录 {checkpoint_dir}）"
+                )
+            return loop.resume(cp, allow_config_drift=allow_config_drift)
+        return loop.run(task)
+    finally:
+        # 线程是 daemon，进程退出时不会拦着；但这里收工更干净。
+        if writer is not None:
+            writer.close()
 
 
 __all__ = [

@@ -27,6 +27,8 @@
 """
 
 from collections.abc import Sequence
+import threading
+import time
 from typing import Any
 
 from agent_workbench.approval import ApprovalDecision, ScriptedApproval
@@ -36,6 +38,7 @@ from agent_workbench.checkpoint import (
     FileCheckpointStore,
     MemoryCheckpointStore,
 )
+from agent_workbench.checkpoint_writer import BackgroundCheckpointWriter
 from agent_workbench.gates import Gate, GateVerdict
 from agent_workbench.loop import (
     STOP_CHECKPOINT_INVALID,
@@ -121,10 +124,13 @@ class _RecordingStore:
     def __init__(self) -> None:
         self.saves: list[int] = []
         self.snapshots: list[Checkpoint] = []
+        # 每次保存发生在**哪个线程**——「默认仍是同步」这条规矩要看得见。
+        self.threads: list[str] = []
         self._inner = MemoryCheckpointStore()
 
     def save(self, cp: Checkpoint) -> None:
         self.saves.append(cp.turns_used)
+        self.threads.append(threading.current_thread().name)
         # 拷一份再留：存的是**快照**，事后改原对象改不到这一份。
         self.snapshots.append(Checkpoint.from_dict(cp.to_dict()))
         self._inner.save(cp)
@@ -706,3 +712,166 @@ def _count_saves(
         f"这次运行的停止原因该是 {expected_stop}，实际：{result.stop_reason}"
     )
     return loop.save_calls
+
+
+# ---------------------------------------------------------------------------
+# 后台写入
+# ---------------------------------------------------------------------------
+
+
+class _BlockingStore:
+    """写盘会一直卡着——模拟「网络后端连不上又不返回」。"""
+
+    def __init__(self) -> None:
+        self.released = threading.Event()
+        self.entered = threading.Event()
+
+    def save(self, cp: Checkpoint) -> None:
+        self.entered.set()
+        self.released.wait(10.0)
+
+    def load(self, run_id: str) -> Checkpoint | None:
+        return None
+
+
+class _TimingModel(ScriptedModel):
+    """记下**第一次被调用**的时刻。"""
+
+    def __init__(self, script: list[dict[str, Any]]) -> None:
+        super().__init__(script)
+        self.first_call_at: float | None = None
+
+    def complete(self, request: ModelRequest) -> ModelResponse:
+        if self.first_call_at is None:
+            self.first_call_at = time.monotonic()
+        return super().complete(request)
+
+
+def test_the_store_is_called_on_the_calling_thread_by_default():
+    """**默认仍是同步**：循环**不自动包装**存储。
+
+    自动包装会改掉既有语义（同步写才能数清落了几次盘），
+    而且库用户自己选 store，也就自己承担那个风险——
+    包装是**入口**的选择，不是循环的强制。
+    """
+    store = _RecordingStore()
+    _loop(store, [{"text": "好了"}]).run("说 hi")
+
+    assert store.saves, "应该落过盘"
+    assert store.threads == [threading.current_thread().name] * len(store.threads), (
+        "默认的写入应该还在调用方线程里"
+    )
+
+
+def test_a_blocked_store_does_not_stall_the_loop_itself():
+    """存储卡住时，**循环本身照样往前跑**。
+
+    收尾时仍会等写盘（上限 `checkpoint_flush_timeout` 秒）——
+    「检查点已存到」这句话必须是真的。但那是在**跑完之后**，
+    不是在跑的过程中把整个运行卡住。
+    """
+    store = _BlockingStore()
+    writer = BackgroundCheckpointWriter(store, flush_timeout=0.2)
+    model = _TimingModel([{"text": "好了"}])
+    loop = ReActLoop(
+        model=model,
+        registry=_registry(),
+        config=AgentConfig(
+            model="scripted", max_turns=10, checkpoint_store=writer
+        ),
+    )
+
+    started = time.monotonic()
+    result = loop.run("说 hi")
+    elapsed_to_first_call = (model.first_call_at or time.monotonic()) - started
+
+    assert result.stop_reason == STOP_COMPLETED
+    assert elapsed_to_first_call < 0.5, (
+        f"模型在 {elapsed_to_first_call:.2f} 秒后才被调用——循环被存储拖住了"
+    )
+    warnings = [e.text for e in result.trajectory.events if e.kind == "warning"]
+    assert any("没能确认落盘" in w for w in warnings), warnings
+
+    store.released.set()
+    writer.close()
+
+
+def test_the_checkpoint_is_on_disk_when_the_run_pauses(tmp_path):
+    """暂停返回时文件真的在——命令行会印「检查点已存到 …」。"""
+    store = FileCheckpointStore(tmp_path)
+    writer = BackgroundCheckpointWriter(store)
+
+    class _Nobody:
+        def decide(self, request):
+            return None
+
+    loop = ReActLoop(
+        model=ScriptedModel(
+            [
+                {
+                    "thinking": "要删文件",
+                    "tools": [
+                        {"name": "delete_file", "input": {"path": "/tmp/x"}},
+                    ],
+                },
+                {"text": "都干完了"},
+            ]
+        ),
+        registry=_destructive_pair(),
+        config=AgentConfig(
+            model="scripted",
+            max_turns=5,
+            approval_policy=_Nobody(),
+            checkpoint_store=writer,
+        ),
+    )
+
+    paused = loop.run("任务")
+    assert paused.stop_reason == STOP_PENDING_APPROVAL
+    assert (tmp_path / "run.json").is_file(), "暂停返回时检查点应该已经落盘"
+    writer.close()
+
+
+def test_the_checkpoint_is_on_disk_when_the_run_ends(tmp_path):
+    """运行结束时也一样：文件在。"""
+    store = FileCheckpointStore(tmp_path)
+    writer = BackgroundCheckpointWriter(store)
+
+    loop = ReActLoop(
+        model=ScriptedModel([{"text": "好了"}]),
+        registry=_registry(),
+        config=AgentConfig(
+            model="scripted", max_turns=10, checkpoint_store=writer
+        ),
+    )
+    result = loop.run("说 hi")
+
+    assert result.stop_reason == STOP_COMPLETED
+    assert (tmp_path / "run.json").is_file()
+    writer.close()
+
+
+def test_a_failing_background_write_is_recorded_as_a_warning():
+    """后台写失败**不冒泡**，但要变成一条 warning。"""
+
+    class _Failing:
+        def save(self, cp: Checkpoint) -> None:
+            raise OSError("磁盘满了")
+
+        def load(self, run_id: str) -> Checkpoint | None:
+            return None
+
+    writer = BackgroundCheckpointWriter(_Failing(), flush_timeout=2.0)
+    loop = ReActLoop(
+        model=ScriptedModel([{"text": "好了"}]),
+        registry=_registry(),
+        config=AgentConfig(
+            model="scripted", max_turns=10, checkpoint_store=writer
+        ),
+    )
+    result = loop.run("说 hi")
+
+    assert result.stop_reason == STOP_COMPLETED, "写盘失败不该拖垮主链路"
+    warnings = [e.text for e in result.trajectory.events if e.kind == "warning"]
+    assert any("检查点写入失败" in w for w in warnings), warnings
+    writer.close()
