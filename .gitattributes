@@ -1,0 +1,12 @@
+# 统一按文本处理：入库时归一化为 LF，检出时按平台决定。
+# 不依赖每个开发者的 git config，Windows 与 Linux 上检出结果一致。
+* text=auto
+
+# 二进制文件不做行尾转换
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary

@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-workbench"
+version = "0.2.0"
+description = "智能体工作台（Agent Workbench）——可中断、可验证、人在环的最小智能体工作台"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+# 核心实现只依赖标准库——这是本模块的设计约束，不要往这里加东西。
+dependencies = []
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=1.0"]
+openai = ["openai>=1.40"]
+otel = ["opentelemetry-api>=1.20"]
+dev = ["pytest>=7.4", "ruff>=0.6", "mypy>=1.8"]
+
+[project.scripts]
+agentworkbench = "agent_workbench.cli:main"
+
+[tool.setuptools]
+packages = ["agent_workbench"]
+
+[tool.pytest.ini_options]
+# 让 pytest 能直接 import agent_workbench（包在 agent_workbench/，测试在 tests/）
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# 只开 E/F/W：这三条在现有代码上已经全绿。
+# I（import 排序）与 UP（pyupgrade）暂不开——开了会引入大面积无关改动。
+select = ["E", "F", "W"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_configs = true
