@@ -13,7 +13,9 @@
     approval.py    人在环审批闸门（破坏性工具先问人）
     gates.py       验证门（交付前的验收）
     checkpoint.py  检查点与恢复（中断可续跑）
+    checkpoint_writer.py  检查点后台写入（卡住的存储不阻塞循环）
     run_config.py  运行配置快照与漂移核对（续跑前对一次配置）
+    usage.py       token 分账与成本核算（内置价格表）
     skills.py      本地 markdown 技能库 -> 模型可调用的 skill 工具
     web.py         HTTP 抓取 / 汇率获取（harness 层工具，不是 bash）
     workbench.py   示例工具 + 真实模型上的三件套装配
@@ -49,6 +51,7 @@ from .checkpoint import (
     FileCheckpointStore,
     MemoryCheckpointStore,
 )
+from .checkpoint_writer import BackgroundCheckpointWriter
 from .config import DEFAULT_MODEL, SYSTEM_PROMPT, load_dotenv
 from .errors import (
     ModelAuthError,
@@ -116,6 +119,15 @@ from .skills import (
 )
 from .tools import Tool, ToolRegistry, ToolValidationError, validate_schema
 from .trajectory import Telemetry, Trajectory, TrajectoryEvent
+from .usage import (
+    PRICE_AS_OF,
+    PRICE_TABLE,
+    ModelTokens,
+    Price,
+    Usage,
+    estimate_cost,
+    price_for,
+)
 from .workbench import (
     DEFAULT_CHECKPOINT_DIR,
     DEFAULT_GATE_PATTERN,
@@ -142,6 +154,7 @@ __all__ = [
     "ApprovalPolicy",
     "ApprovalRequest",
     "AutoApprove",
+    "BackgroundCheckpointWriter",
     "CallableGate",
     "CallbackApproval",
     "Checkpoint",
@@ -173,6 +186,10 @@ __all__ = [
     "ModelRequest",
     "ModelResponse",
     "ModelServerError",
+    "ModelTokens",
+    "PRICE_AS_OF",
+    "PRICE_TABLE",
+    "Price",
     "ROLES",
     "ROLE_ASSISTANT",
     "ROLE_FINAL",
@@ -208,14 +225,17 @@ __all__ = [
     "ToolValidationError",
     "Trajectory",
     "TrajectoryEvent",
+    "Usage",
     "build_demo_registry",
     "default_skills_root",
+    "estimate_cost",
     "extract_rate",
     "fetch_fx_rate",
     "format_observation",
     "http_get",
     "load_dotenv",
     "parse_skill_file",
+    "price_for",
     "prompt_injection_guardrail",
     "register_skill_tool",
     "register_web_tools",

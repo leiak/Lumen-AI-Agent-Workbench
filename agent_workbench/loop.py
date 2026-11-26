@@ -34,6 +34,7 @@ from .retry import RetryPolicy, call_with_retry
 from .run_config import ConfigDriftError, ConfigSnapshot, diff_snapshots, snapshot_config
 from .tools import ToolRegistry
 from .trajectory import Telemetry, Trajectory
+from .usage import Usage
 
 # ---------------------------------------------------------------------------
 # 6. 停止条件与轮次预算
@@ -331,6 +332,15 @@ class AgentResult:
     @property
     def ok(self) -> bool:
         return self.stop_reason in (STOP_COMPLETED, STOP_FINISH)
+
+    @property
+    def usage(self) -> Usage:
+        """这次运行烧掉的 token 与它折合多少钱。
+
+        **从轨迹里取**（而不是存一份）：轨迹才是这次运行的事实，
+        存两份就得考虑它们分叉——而分叉了的账没人查得出来。
+        """
+        return self.trajectory.usage
 
 
 # -- 护栏示例 ---------------------------------------------------------------
@@ -1579,6 +1589,7 @@ class ReActLoop:
             gate_attempts=self._gate_attempts,
             created_at=datetime.now(timezone.utc).isoformat(),
             config_snapshot=self._config_snapshot().to_dict(),
+            usage=self.trajectory.usage.to_dict(),
         )
 
     def _advance_checkpoint(
@@ -1608,6 +1619,9 @@ class ReActLoop:
         # 而「原来那份没核对过」这件事已经记进轨迹了。
         if cp.config_snapshot is None:
             cp.config_snapshot = self._config_snapshot().to_dict()
+        # 用量是**状态**（会往前走），不像配置快照那样只补一次。
+        # 金额不在这里——价格会变，金额是报出来的时候按当前价格算的。
+        cp.usage = self.trajectory.usage.to_dict()
         return cp
 
     def _persist(self, cp: Checkpoint) -> None:
@@ -2143,6 +2157,15 @@ class ReActLoop:
         # 轮次就是整次运行的熔断器，读错了熔断器就失灵了。
         self.trajectory.turns_used = cp.turns_used
         self.trajectory.total_tokens = cp.total_tokens
+        # 用量：**顶层 `cp.usage` 是权威**（与轮次/token 同款口径），
+        # 轨迹里那份只是副本。旧检查点没有这个键 = 没有用量，不报错。
+        if cp.usage is not None:
+            try:
+                self.trajectory.usage = Usage.from_dict(cp.usage)
+            except Exception as exc:  # noqa: BLE001 - 坏数据一律 fail-closed
+                return self._invalid_checkpoint(
+                    cp, f"检查点里的 token 用量不可用：{type(exc).__name__}: {exc}"
+                )
         self._gate_attempts = cp.gate_attempts
         self._user_task = cp.user_task
         # 恢复期间有效的 run_id 是**检查点自己的**：
@@ -2328,6 +2351,15 @@ class ReActLoop:
                     self.trajectory.stop_reason = None
 
                 self.trajectory.total_tokens += response.input_tokens + response.output_tokens
+                # 分账：把这次调用的 token 记到**实际用的那个模型**名下
+                #（`self.model.name` = 适配器真正发出去的那个 id）。
+                # 金额不在这里算——价格会变，报出来的时候按当前价格算。
+                self.trajectory.usage.add(
+                    model=self.model.name,
+                    input_tokens=response.input_tokens,
+                    output_tokens=response.output_tokens,
+                    cached_input_tokens=response.cached_input_tokens,
+                )
                 if response.thinking:
                     self.trajectory.record(turn, "thought", text=response.thinking)
                 elif response.text:

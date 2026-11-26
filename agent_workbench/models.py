@@ -52,8 +52,16 @@ class ModelResponse:
     text: str = ""
     thinking: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    # `input_tokens` 是**输入 token 总量**（含命中缓存的那部分），
+    # `cached_input_tokens` 是其中命中缓存的数量。
+    #
+    # **两个厂商的报法不一样**（Anthropic 的 `input_tokens` 不含
+    # 缓存读取，DeepSeek 的 `prompt_tokens` 含缓存命中），
+    # **归一化在适配器里做**——只有适配器知道厂商的形状。
+    # 循环拿到的永远是同一套口径（见 `usage.py`）。
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_input_tokens: int = 0
     stop_reason: str = ""
     stop_details: Any = None
     raw_blocks: list[dict[str, Any]] | None = None
@@ -139,12 +147,17 @@ class AnthropicModel(Model):
                 tool_calls.append(ToolCall(id=block.id, name=block.name, input=dict(block.input)))
 
         usage = response.usage
+        # Anthropic 报的是「**没命中缓存**的输入」+「缓存读取」两块，
+        # 归一化成「输入总量」+「其中命中多少」。
+        cached = getattr(usage, "cache_read_input_tokens", 0) or 0
+        fresh = getattr(usage, "input_tokens", 0) or 0
         return ModelResponse(
             text="\n".join(p for p in text_parts if p).strip(),
             thinking="\n".join(p for p in thinking_parts if p).strip() or None,
             tool_calls=tool_calls,
-            input_tokens=getattr(usage, "input_tokens", 0) or 0,
+            input_tokens=fresh + cached,
             output_tokens=getattr(usage, "output_tokens", 0) or 0,
+            cached_input_tokens=cached,
             stop_reason=getattr(response, "stop_reason", "") or "",
             stop_details=getattr(response, "stop_details", None),
             raw_blocks=raw_blocks or None,
@@ -374,12 +387,17 @@ class DeepSeekModel(Model):
             )
 
         usage = getattr(response, "usage", None)
+        # DeepSeek 的 `prompt_tokens` **已经含**缓存命中的那部分，
+        # 缓存命中数单独报在 `prompt_cache_hit_tokens`。
+        # 归一化成「输入总量」+「其中命中多少」（与 Anthropic 同一套口径）。
+        cached = getattr(usage, "prompt_cache_hit_tokens", 0) or 0
         return ModelResponse(
             text=text,
             thinking=reasoning,
             tool_calls=tool_calls,
             input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
             output_tokens=getattr(usage, "completion_tokens", 0) or 0,
+            cached_input_tokens=cached,
             stop_reason=getattr(choice, "finish_reason", "") or "",
         )
 
@@ -484,5 +502,6 @@ class ScriptedModel(Model):
             tool_calls=calls,
             input_tokens=item.get("input_tokens", 120),
             output_tokens=item.get("output_tokens", 40),
+            cached_input_tokens=item.get("cached_input_tokens", 0),
             stop_reason=item.get("stop_reason", "tool_use" if calls else "end_turn"),
         )

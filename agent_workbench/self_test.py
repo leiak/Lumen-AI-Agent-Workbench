@@ -16,7 +16,9 @@ from typing import Any
 
 from .config import load_dotenv
 from .demo import build_demo_registry, demo_guardrail
+from .errors import ModelAuthError, ModelRateLimitError
 from .loop import (
+    STOP_API_ERROR,
     STOP_COMPLETED,
     STOP_FINISH,
     STOP_GUARDRAIL,
@@ -28,8 +30,10 @@ from .loop import (
     TaskClass,
     prompt_injection_guardrail,
 )
+from .checkpoint import MemoryCheckpointStore
 from .messages import MessageBuffer, ToolCall, ToolResult
 from .models import DeepSeekModel, ScriptedModel
+from .retry import RetryPolicy
 from .skills import SkillLoadError, SkillRegistry
 from .tools import ToolRegistry
 
@@ -152,6 +156,27 @@ def _fake_tool_call(name: str, arguments: str, call_id: str | None = None) -> _F
 
 def _fake_text(text: str) -> _FakeMessage:
     return _FakeMessage(content=text)
+
+
+class _FlakyModel(ScriptedModel):
+    """第一次调用抛一个错，之后照剧本走。
+
+    用来验**重试**：可重试的错误应该重试并成功，
+    不可重试的错误应该只试一次（见 ADR-0013）。
+    """
+
+    def __init__(self, error: BaseException, script: list[dict[str, Any]]) -> None:
+        super().__init__(script, name="flaky")
+        self._error = error
+        self._failed = False
+        self.calls = 0
+
+    def complete(self, request: Any) -> Any:
+        self.calls += 1
+        if not self._failed:
+            self._failed = True
+            raise self._error
+        return super().complete(request)
 
 
 def self_test() -> int:
@@ -673,6 +698,60 @@ def self_test() -> int:
               bool(obs_list) and 'trust="untrusted"' in obs_list[0].text)
     finally:
         os.environ.pop("AGENT_FX_SOURCES", None)
+
+    # 30) 模型调用失败的重试：可重试的会重试，不可重试的不重试
+    #     退避时间给 0——自检不该真的等一秒。
+    fast_retry = RetryPolicy(max_attempts=3, base_delay=0.0, jitter=0.0)
+    flaky = _FlakyModel(ModelRateLimitError("429 限流"), [{"text": "好了。"}])
+    loop = ReActLoop(
+        model=flaky,
+        registry=registry,
+        config=AgentConfig(enable_telemetry=False, model_retry=fast_retry),
+    )
+    r = loop.run("hi")
+    check("可重试的失败会重试并成功",
+          r.stop_reason == STOP_COMPLETED and flaky.calls == 2,
+          f"{r.stop_reason} 调用 {flaky.calls} 次")
+
+    bad = _FlakyModel(ModelAuthError("401 key 不对"), [{"text": "好了。"}])
+    loop = ReActLoop(
+        model=bad,
+        registry=registry,
+        config=AgentConfig(enable_telemetry=False, model_retry=fast_retry),
+    )
+    r = loop.run("hi")
+    check("不可重试的失败只试一次",
+          r.stop_reason == STOP_API_ERROR and bad.calls == 1,
+          f"{r.stop_reason} 调用 {bad.calls} 次")
+
+    # 31) 检查点里存着运行配置：续跑时才对得上「当初那次」
+    store = MemoryCheckpointStore()
+    loop = ReActLoop(
+        model=ScriptedModel([{"text": "好了。"}]),
+        registry=registry,
+        config=AgentConfig(enable_telemetry=False, checkpoint_store=store),
+    )
+    loop.run("hi")
+    cp = store.load("run")
+    check("检查点里存着运行配置快照",
+          cp is not None and cp.config_snapshot is not None
+          and bool(cp.config_snapshot.get("model")),
+          str(cp.config_snapshot) if cp is not None else "没有检查点")
+
+    # 32) token 用量与金额：认得出来的模型要算得出钱
+    loop = ReActLoop(
+        model=ScriptedModel(
+            [{"text": "好了。", "input_tokens": 1000, "output_tokens": 100}],
+            name="claude-opus-5",
+        ),
+        registry=registry,
+        config=AgentConfig(enable_telemetry=False),
+    )
+    r = loop.run("hi")
+    check("token 分账与金额都算得出来",
+          r.usage.input_tokens == 1000 and r.usage.output_tokens == 100
+          and r.usage.cost_usd is not None and r.usage.cost_usd > 0,
+          f"{r.usage.render()}")
 
     print()
     if failures:

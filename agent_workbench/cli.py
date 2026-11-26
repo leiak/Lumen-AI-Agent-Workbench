@@ -23,6 +23,7 @@
   --resume-run ID         从检查点续跑某次运行
   --allow-config-drift    续跑时跳过配置漂移核对（确认要换配置时才加）
   --sync-checkpoint       检查点同步写盘（默认后台写，不阻塞循环）
+  --retry-attempts N      模型调用失败最多试几次（默认 3；1 = 不重试）
 
 修饰符**只给真实模型运行时**才有意义；单独给会报错退出（退出码 2），
 不静默忽略——静默忽略就是「用户以为开上了验证门，其实没有」。
@@ -54,6 +55,7 @@ from .demo import (
 from .loop import STOP_COMPLETED, STOP_FINISH, STOP_PENDING_APPROVAL
 from .run_config import ConfigDriftError
 from .self_test import self_test
+from .usage import PRICE_ENV_VAR, price_override_problem
 from .workbench import (
     DEFAULT_CHECKPOINT_DIR,
     DEFAULT_GATE_PATTERN,
@@ -81,6 +83,7 @@ def _modifier_problem(args: argparse.Namespace) -> str | None:
             ("--resume-run", args.resume_run is not None),
             ("--allow-config-drift", bool(getattr(args, "allow_config_drift", False))),
             ("--sync-checkpoint", bool(getattr(args, "sync_checkpoint", False))),
+            ("--retry-attempts", getattr(args, "retry_attempts", None) is not None),
         )
         if given
     ]
@@ -91,6 +94,11 @@ def _modifier_problem(args: argparse.Namespace) -> str | None:
             f"{'、'.join(used)} 只对真实模型运行（--live / --deepseek）有意义；"
             "离线演示里三件套各有各的开关"
         )
+    attempts = getattr(args, "retry_attempts", None)
+    if attempts is not None and attempts < 1:
+        # 0 次尝试 = 一次都不试——那不是「重试」，那是「不跑」。
+        # 1 = 只试一次（不重试）——那是合法的。
+        return f"--retry-attempts 至少是 1（1 = 不重试），得到 {attempts}"
     if getattr(args, "allow_config_drift", False) and args.resume_run is None:
         # 没有续跑就没有「当初那次」——这个开关没有对象。
         # 静默忽略 = 用户以为放行了什么，其实什么都没发生。
@@ -128,6 +136,9 @@ def _run_notes(
         notes.append("审批闸门：破坏性工具在终端里问人")
     if args.resume_run is not None:
         notes.append(f"续跑：{args.resume_run}")
+    attempts = getattr(args, "retry_attempts", None)
+    if attempts is not None:
+        notes.append(f"模型重试：最多试 {attempts} 次")
     return notes
 
 
@@ -242,10 +253,31 @@ def _run_online(args: argparse.Namespace) -> int:
         resume_run=args.resume_run,
         allow_config_drift=bool(getattr(args, "allow_config_drift", False)),
         background_checkpoint=not bool(getattr(args, "sync_checkpoint", False)),
+        retry_attempts=getattr(args, "retry_attempts", None),
     )
     print(result.trajectory.render())
     print("\n最终答案:", result.answer)
+    _print_cost(result)
     return _run_exit_code(result, args, checkpoint_dir, policy)
+
+
+def _print_cost(result) -> None:
+    """单独一行成本：**算不出来就说算不出来**，并给出覆盖的办法。
+
+    金额算不出来**不是**「这次免费」——报 0 会被读成免费，
+    而真相是「这个模型的价格表里没有它」（见 ADR-0015）。
+    """
+    usage = result.usage
+    print(f"[成本] {usage.cost_text()}")
+    problem = price_override_problem()
+    if problem is not None:
+        # 覆盖写坏了却没人吭声 = 用户以为自己按自定义价算的。
+        print(f"       价格覆盖没生效：{problem}")
+    elif usage.cost_usd is None:
+        print(
+            f"       用 {PRICE_ENV_VAR} 覆盖价格表"
+            '（JSON，如 {"deepseek-chat": {"input": 2.0, "output": 8.0}}）'
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -326,6 +358,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--sync-checkpoint",
         action="store_true",
         help="检查点同步写盘（默认后台写：卡住的存储不会卡住循环）",
+    )
+    parser.add_argument(
+        "--retry-attempts",
+        type=int,
+        default=None,
+        metavar="N",
+        help="模型调用失败最多试几次（默认 3；1 = 不重试）",
     )
     return parser
 

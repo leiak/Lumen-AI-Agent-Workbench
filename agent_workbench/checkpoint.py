@@ -29,6 +29,7 @@ from typing import Any, Protocol, runtime_checkable
 from .messages import MessageBuffer
 from .run_config import ConfigSnapshot
 from .trajectory import Trajectory
+from .usage import Usage
 
 SCHEMA_VERSION = 1
 
@@ -117,6 +118,17 @@ class Checkpoint:
     # 就得跟 `loop.py` 的 `_counter_problem` 保持同一套口径——
     # 嵌套一个 dict 就绕开了那套「计数器」语义（它本来就不是计数器）。
     config_snapshot: dict[str, Any] | None = None
+    # **token 用量**（可选）：分账用的输入 / 输出 / 缓存命中数。
+    #
+    # **只存 token，不存金额**：价格会变，而 token 不会——
+    # 金额在报出来的时候按**当前**价格表算（见 `usage.py`）。
+    # 所以同一份检查点在不同日期算出的金额可能不同：
+    # 那是「按今天的价格算这次运行的 token 花费」，**不是账单**。
+    #
+    # 同样是 **dict 形态 + 可选**：不跟 `turns_used` / `total_tokens`
+    # 抢「计数器」那套校验口径（`checkpoint.py` 的 `_int_field` 与
+    # `loop.py` 的 `_counter_problem`），也绕开了旧文件读不出来的坑。
+    usage: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +151,7 @@ class Checkpoint:
             "config_snapshot": (
                 dict(self.config_snapshot) if self.config_snapshot is not None else None
             ),
+            "usage": dict(self.usage) if self.usage is not None else None,
         }
 
     @classmethod
@@ -163,6 +176,12 @@ class Checkpoint:
             # 快照**里面**的形状也在这里验：坏数据在读盘时就炸，
             # 而不是潜伏到 resume() 里才炸（那时报错会离原因十万八千里）。
             ConfigSnapshot.from_dict(config_snapshot)
+        # 用量同理：有就必须是字典，形状坏了在读盘时就炸。
+        usage = data.get("usage")
+        if usage is not None:
+            if not isinstance(usage, dict):
+                raise ValueError(f"usage 必须是字典，得到 {type(usage).__name__}")
+            Usage.from_dict(usage)
         # **立刻**解析一遍：结构坏了要在读盘时就炸出来，
         # 而不是潜伏到 resume() 里变成一个裸 KeyError——
         # 报错指向 Message.from_dict，离真正的原因十万八千里。
@@ -180,6 +199,7 @@ class Checkpoint:
             gate_attempts=_int_field(data, "gate_attempts", 0),
             created_at=data.get("created_at", ""),
             config_snapshot=config_snapshot,
+            usage=usage,
         )
 
 

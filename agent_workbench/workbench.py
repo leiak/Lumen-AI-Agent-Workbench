@@ -35,6 +35,7 @@ from .loop import (
     prompt_injection_guardrail,
 )
 from .models import AnthropicModel, DeepSeekModel, Model
+from .retry import RetryPolicy
 from .skills import SkillRegistry
 from .tools import ToolRegistry
 from .web import register_web_tools
@@ -302,6 +303,7 @@ def run_workbench(
     model: Model | None = None,
     allow_config_drift: bool = False,
     background_checkpoint: bool = True,
+    retry_attempts: int | None = None,
 ) -> AgentResult:
     """跑一次运行，三件套按需接上。
 
@@ -315,7 +317,8 @@ def run_workbench(
       * `resume_run` —— 续跑哪一次运行（从 `checkpoint_dir` 里读）；
       * `registry` / `model` —— 换掉示例工具 / 模型（测试与自定义用）；
       * `allow_config_drift` —— 续跑时**跳过**配置漂移核对（默认不跳）；
-      * `background_checkpoint` —— 检查点**后台写入**（默认开）。
+      * `background_checkpoint` —— 检查点**后台写入**（默认开）；
+      * `retry_attempts` —— 模型调用失败最多试几次（`None` = 用默认的 3 次）。
 
     **续跑时不传 `approval`**：`resume()` 会**重新问一次策略**。
     人先前给过的批准不可再推导，但策略问得出「这次批不批」——
@@ -345,6 +348,11 @@ def run_workbench(
         model=model.name,
         max_turns=TaskClass.SHORT,
         guardrail=prompt_injection_guardrail,
+        # 重试策略：**默认开、最多 3 次**（见 ADR-0013）。
+        # `retry_attempts` 给了就按给的来（1 = 不重试）。
+        model_retry=(
+            RetryPolicy() if retry_attempts is None else RetryPolicy(max_attempts=retry_attempts)
+        ),
         # `gates` 只在**有**门时才是非空的：`AgentConfig` 每次赋值都会把它
         # 物化成 tuple（fail-closed 的一部分，见 loop.py 的说明）。
         gates=(RegexGate("regex", gate_pattern),) if gate_pattern else (),

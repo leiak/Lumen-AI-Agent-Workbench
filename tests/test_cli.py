@@ -163,3 +163,32 @@ def test_the_bypass_flag_lets_the_command_line_run_through(
         )
         == 0
     )
+
+
+# ---------------------------------------------------------------------------
+# 重试次数
+# ---------------------------------------------------------------------------
+
+
+def test_retry_attempts_without_a_real_model_run_is_rejected():
+    """修饰符单独给 -> 报错退出，不静默忽略。"""
+    assert cli.main(["--retry-attempts", "5"]) == 2
+
+
+def test_retry_attempts_below_one_is_rejected():
+    """0 次尝试 = 一次都不试——那不是「重试」，那是「不跑」。"""
+    assert cli.main(["--deepseek", "--retry-attempts", "0"]) == 2
+
+
+def test_retry_attempts_of_one_is_allowed():
+    """1 = 只试一次（不重试）——那是合法的。"""
+    args = cli.build_parser().parse_args(["--deepseek", "--retry-attempts", "1"])
+    assert args.retry_attempts == 1
+
+
+def test_the_retry_count_is_shown_in_the_run_notes(monkeypatch, capsys):
+    """给了几次就要说出来——这次运行到底怎么配的。"""
+    _patch_model(monkeypatch)
+    assert cli.main(["--deepseek", "--retry-attempts", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "最多试 5 次" in out

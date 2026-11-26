@@ -17,6 +17,8 @@ try:  # pragma: no cover - 取决于运行环境
 except ImportError:  # pragma: no cover
     otel_trace = None  # type: ignore[assignment]
 
+from .usage import Usage
+
 # ---------------------------------------------------------------------------
 # 3. 轨迹记录
 # ---------------------------------------------------------------------------
@@ -78,6 +80,11 @@ class Trajectory:
         self.final_answer: str = ""
         self.turns_used: int = 0
         self.total_tokens: int = 0
+        # **分账用的用量**（输入 / 输出 / 缓存命中，按模型分开）。
+        #
+        # `total_tokens` 仍是权威的那一行（检查点的规矩），
+        # `usage` 只负责把 token 拆开、并折算成金额（见 `usage.py`）。
+        self.usage: Usage = Usage()
 
     def record(self, turn: int, kind: str, **kwargs: Any) -> None:
         self.events.append(TrajectoryEvent(turn=turn, kind=kind, **kwargs))
@@ -102,7 +109,9 @@ class Trajectory:
                 lines.append(f"[turn {e.turn}] WARN  {e.kind.upper()}  {e.text}")
         lines.append("")
         lines.append(
-            f"停止原因: {self.stop_reason} | 轮次: {self.turns_used} | 累计 token: {self.total_tokens}"
+            f"停止原因: {self.stop_reason} | 轮次: {self.turns_used} | "
+            f"累计 token: {self.total_tokens}（{self.usage.token_text()}）| "
+            f"{self.usage.cost_text()}"
         )
         return "\n".join(lines)
 
@@ -112,6 +121,8 @@ class Trajectory:
             "final_answer": self.final_answer,
             "turns_used": self.turns_used,
             "total_tokens": self.total_tokens,
+            # **加法**：旧文件缺这个键 = 没有用量（不是坏文件）。
+            "usage": self.usage.to_dict(),
             "events": [e.to_dict() for e in self.events],
         }
 
@@ -137,6 +148,8 @@ class Trajectory:
         traj.final_answer = data.get("final_answer", "")
         traj.turns_used = int(data.get("turns_used", 0))
         traj.total_tokens = int(data.get("total_tokens", 0))
+        # 用量是**加法**：旧文件没有这个键 = 没有用量，不是坏文件。
+        traj.usage = Usage.from_dict(data.get("usage") or {})
         return traj
 
 
