@@ -11,7 +11,18 @@
 `DeepSeekModel(client=fake)` 收到 client 就不会去建真 client。
 """
 
-from agent_workbench.models import DeepSeekModel, ModelRequest
+import pytest
+
+from agent_workbench.errors import (
+    ModelAuthError,
+    ModelBadRequestError,
+    ModelConnectionError,
+    ModelError,
+    ModelRateLimitError,
+    ModelServerError,
+    classify,
+)
+from agent_workbench.models import AnthropicModel, DeepSeekModel, ModelRequest
 
 
 # --- 最小替身：只提供 DeepSeek 适配器用到的那几个属性 ----------------------
@@ -209,3 +220,145 @@ def test_valid_arguments_are_parsed_into_the_input():
 
     assert call.parse_error is None
     assert call.input == {"path": "/tmp/x"}
+
+
+# --- 错误分类与翻译 ---------------------------------------------------------
+#
+# 翻译逻辑以前**在 pytest 里零覆盖**（只有自检覆盖了 401 那一条）——
+# 改坏了要等到自检才发现，而自检跑得比测试晚。
+#
+# 这里盯住两件事：
+#   1. **类型说清能不能重试**（ADR-0013）：401 不重试，429/5xx/超时重试；
+#   2. **提示文案一个字都不丢**——那句「请检查 DEEPSEEK_API_KEY」是运维
+#      真正用得上的东西，换个异常类型不该把它弄丢。
+
+
+def _exc(name: str, message: str = "boom", status: int | None = None) -> Exception:
+    """造一个「像厂商异常」的替身：类名 + 可选的 status_code。"""
+    cls = type(name, (Exception,), {})
+    exc = cls(message)
+    if status is not None:
+        exc.status_code = status  # type: ignore[attr-defined]
+    return exc
+
+
+def test_a_401_becomes_an_auth_error_that_is_not_retryable():
+    """key 写错了 -> **不重试**：重试三次只是白烧配额，该做的是改配置。"""
+    translated = DeepSeekModel._translate_error(_exc("AuthenticationError", "401 bad key"))
+
+    assert isinstance(translated, ModelAuthError)
+    assert translated.retryable is False
+    assert "DEEPSEEK_API_KEY" in str(translated), "运维提示不能丢"
+    # 老断言继续成立：厂商异常历来就翻译成 RuntimeError
+    assert isinstance(translated, RuntimeError)
+
+
+def test_a_403_becomes_an_auth_error_too():
+    translated = DeepSeekModel._translate_error(_exc("PermissionDeniedError", "403"))
+
+    assert isinstance(translated, ModelAuthError)
+    assert translated.retryable is False
+
+
+def test_a_429_becomes_a_retryable_rate_limit_error():
+    """限流 -> **可重试**：等一会儿配额就回来了。"""
+    translated = DeepSeekModel._translate_error(_exc("RateLimitError", "429 slow down"))
+
+    assert isinstance(translated, ModelRateLimitError)
+    assert translated.retryable is True
+
+
+def test_a_connection_failure_becomes_a_retryable_connection_error():
+    translated = DeepSeekModel._translate_error(_exc("APITimeoutError", "timed out"))
+
+    assert isinstance(translated, ModelConnectionError)
+    assert translated.retryable is True
+
+
+def test_an_unknown_error_is_returned_untouched():
+    """认不出来 -> **原样返回**：不认识就别替人做主（也就不重试）。"""
+    original = _exc("SomethingWeird", "who knows")
+
+    assert DeepSeekModel._translate_error(original) is original
+
+
+def test_a_status_code_alone_is_enough_to_classify():
+    """名字不认识，但状态码认识 -> 照样分类（没有厂商专属文案，但类型对）。"""
+    translated = DeepSeekModel._translate_error(_exc("OpaqueSDKError", "boom", status=429))
+
+    assert isinstance(translated, ModelRateLimitError)
+    assert translated.retryable is True
+
+    server = DeepSeekModel._translate_error(_exc("OpaqueSDKError", "boom", status=503))
+    assert isinstance(server, ModelServerError)
+    assert server.retryable is True
+
+    bad = DeepSeekModel._translate_error(_exc("OpaqueSDKError", "boom", status=400))
+    assert isinstance(bad, ModelBadRequestError)
+    assert bad.retryable is False
+
+
+def test_an_error_raised_by_the_client_comes_back_translated():
+    """**整条路**都翻译：假 client 抛 429 -> 调用方拿到的是可重试的类型。"""
+    model = DeepSeekModel(client=_RaisingClient(_exc("RateLimitError", "429")))
+
+    with pytest.raises(ModelRateLimitError) as excinfo:
+        model.complete(_request())
+
+    assert excinfo.value.retryable is True
+
+
+def test_the_anthropic_adapter_also_translates():
+    """Anthropic 那一侧以前**完全不翻译**——分不出 key 写错了还是限流了。"""
+    translated = AnthropicModel._translate_error(_exc("AuthenticationError", "401 bad key"))
+
+    assert isinstance(translated, ModelAuthError)
+    assert translated.retryable is False
+    assert "ANTHROPIC_API_KEY" in str(translated)
+
+    limited = AnthropicModel._translate_error(_exc("RateLimitError", "429"))
+    assert isinstance(limited, ModelRateLimitError)
+    assert limited.retryable is True
+
+
+def test_an_unknown_anthropic_error_is_returned_untouched():
+    original = _exc("SomethingWeird", "who knows")
+
+    assert AnthropicModel._translate_error(original) is original
+
+
+def test_classify_gives_up_on_an_exception_it_does_not_know():
+    assert classify(_exc("SomethingWeird", "boom")) is None
+    assert classify(RuntimeError("boom")) is None
+
+
+def test_every_model_error_is_a_runtime_error():
+    """全部继承 `RuntimeError`——命令行把 `RuntimeError` 打成「配置错误：…」，
+    老的调用方与老的断言继续成立。"""
+    for cls in (
+        ModelAuthError,
+        ModelBadRequestError,
+        ModelConnectionError,
+        ModelRateLimitError,
+        ModelServerError,
+    ):
+        assert issubclass(cls, ModelError)
+        assert issubclass(cls, RuntimeError)
+
+
+class _RaisingClient:
+    """只会抛异常的假 client。"""
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+
+    @property
+    def chat(self):
+        return self
+
+    @property
+    def completions(self):
+        return self
+
+    def create(self, **kwargs):
+        raise self._exc

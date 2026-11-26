@@ -27,6 +27,12 @@ except ImportError:  # pragma: no cover
     openai = None  # type: ignore[assignment]
 
 from .config import DEFAULT_MODEL
+from .errors import (
+    ModelAuthError,
+    ModelConnectionError,
+    ModelRateLimitError,
+    classify,
+)
 from .messages import MessageBuffer, ToolCall
 from .tools import ToolRegistry
 
@@ -112,18 +118,10 @@ class AnthropicModel(Model):
             "messages": request.messages,
             "tools": request.tools,
         }
-        if self.server_side_fallback:
-            try:
-                response = self._client.beta.messages.create(
-                    **kwargs,
-                    betas=["server-side-fallback-2026-07-01"],
-                    fallbacks="default",
-                )
-            except anthropic.BadRequestError:
-                # 账号/区域不支持该 beta 时退回普通端点
-                response = self._client.messages.create(**kwargs)
-        else:
-            response = self._client.messages.create(**kwargs)
+        try:
+            response = self._call(kwargs)
+        except Exception as exc:  # noqa: BLE001 - 翻译成能照着做的提示
+            raise self._translate_error(exc) from exc
 
         text_parts: list[str] = []
         thinking_parts: list[str] = []
@@ -151,6 +149,71 @@ class AnthropicModel(Model):
             stop_details=getattr(response, "stop_details", None),
             raw_blocks=raw_blocks or None,
         )
+
+    # -- 内部 ---------------------------------------------------------------
+
+    def _call(self, kwargs: dict[str, Any]) -> Any:
+        """真正发出去的那次调用（beta 端点 + 降级到普通端点）。
+
+        **单独一个方法**：翻译异常的那层要在**外面**包住整个调用，
+        而 beta 降级要在这**里面**——降级换的是**请求形状**，
+        不是「失败了就再来一次」（见 ADR-0013：形状降级不是重试）。
+        """
+        if self.server_side_fallback:
+            try:
+                return self._client.beta.messages.create(
+                    **kwargs,
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                )
+            except anthropic.BadRequestError:
+                # 账号/区域不支持该 beta 时退回普通端点
+                return self._client.messages.create(**kwargs)
+        return self._client.messages.create(**kwargs)
+
+    @staticmethod
+    def _translate_error(exc: BaseException) -> BaseException:
+        """把 Anthropic 异常翻译成一句能照着做的提示。
+
+        **这一层以前是空的**——Anthropic 适配器把厂商异常原样抛出，
+        于是循环只知道「api_error」，分不出「key 写错了」（改配置才对）
+        和「限流了」（等一会儿再来才对）。
+
+        **提示文字一个字节都不改**：那句「请检查 ANTHROPIC_API_KEY」
+        才是运维真正用得上的东西——换了个异常类型不该把文案弄丢。
+        """
+        name = type(exc).__name__
+        if name == "AuthenticationError":
+            return ModelAuthError(
+                f"Anthropic 拒绝了该 API key（401）：{exc}。"
+                "请检查 ANTHROPIC_API_KEY 是否写对、是否已失效或被撤销。"
+            )
+        if name == "PermissionDeniedError":
+            return ModelAuthError(
+                f"Anthropic 拒绝了该请求（403）：{exc}。请检查这个 key 是否有权访问该模型。"
+            )
+        if name == "RateLimitError":
+            return ModelRateLimitError(
+                f"Anthropic 限流（429）：{exc}。稍后重试，或降低并发/轮次预算。"
+            )
+        if name in {
+            "APITimeoutError",
+            "APIConnectionError",
+            "ConnectError",
+            "ConnectTimeout",
+            "ReadTimeout",
+            "Timeout",
+            "TimeoutException",
+        }:
+            return ModelConnectionError(
+                f"连不上 Anthropic（{name}）：{exc}。请检查网络与代理设置。"
+            )
+        # 名字不认识，但状态码认识：照样分类——只是没有厂商专属的运维提示。
+        cls = classify(exc)
+        if cls is not None:
+            return cls(f"{type(exc).__name__}: {exc}")
+        # 真的认不出来 -> 原样抛出：**不重试**。不认识就别替人做主。
+        return exc
 
 
 def _has_reasoning(messages: list[dict[str, Any]]) -> bool:
@@ -347,27 +410,39 @@ class DeepSeekModel(Model):
 
         循环会把任何异常记成 api_error，所以这是唯一能让用户看懂
         「到底是自己没配好还是网络不通」的地方。
+
+        **翻译出来的类型说清「能不能重试」**：401 与 429 都是 RuntimeError，
+        但前者重试只是白烧配额（key 写错了要去改配置），
+        后者等一会儿就该再试一次（见 ADR-0013）。
+
+        **提示文字一个字节都不改**：那句「请检查 DEEPSEEK_API_KEY」
+        才是运维真正用得上的东西——换了个异常类型不该把文案弄丢。
         """
         name = type(exc).__name__
         if name == "AuthenticationError":
-            return RuntimeError(
+            return ModelAuthError(
                 f"DeepSeek 拒绝了该 API key（401）：{exc}。"
                 "请检查 DEEPSEEK_API_KEY 是否写对、是否已失效或被撤销。"
             )
         if name == "PermissionDeniedError":
-            return RuntimeError(
+            return ModelAuthError(
                 f"DeepSeek 拒绝了该请求（403）：{exc}。请检查这个 key 是否有权访问该模型。"
             )
         if name == "RateLimitError":
-            return RuntimeError(
+            return ModelRateLimitError(
                 f"DeepSeek 限流（429）：{exc}。稍后重试，或降低并发/轮次预算。"
             )
         if name in {"APITimeoutError", "APIConnectionError", "ConnectError"}:
-            return RuntimeError(
+            return ModelConnectionError(
                 f"连不上 DeepSeek（{name}）：{exc}。"
                 "请检查网络与 base_url；若本机代理会重置 CONNECT 隧道，"
                 "设 NO_PROXY=api.deepseek.com 或 DEEPSEEK_NO_PROXY=1 可直连。"
             )
+        # 名字不认识，但状态码认识：照样分类——只是没有厂商专属的运维提示。
+        cls = classify(exc)
+        if cls is not None:
+            return cls(f"{type(exc).__name__}: {exc}")
+        # 真的认不出来 -> 原样抛出：**不重试**。不认识就别替人做主。
         return exc
 
 
