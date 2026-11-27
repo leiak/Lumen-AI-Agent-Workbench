@@ -25,6 +25,7 @@ from agent_workbench.gates import RegexGate
 from agent_workbench.loop import (
     STOP_COMPLETED,
     STOP_MAX_TURNS,
+    STOP_PENDING_APPROVAL,
     AgentConfig,
     ReActLoop,
 )
@@ -53,6 +54,37 @@ def _registry() -> ToolRegistry:
 #: 第一轮就调工具——这样 `max_turns=1` 会撞上限，
 #: 留下的是一份**还没跑完**的检查点（终态的检查点不会被驱动）。
 _FIRST_SCRIPT = [{"tools": [{"name": "echo", "input": {"text": "hi"}}]}]
+
+
+def _destructive_registry() -> ToolRegistry:
+    """带一个**破坏性**工具的注册表——审批闸门只对破坏性工具发问。"""
+    registry = ToolRegistry()
+
+    @registry.tool(
+        "delete_file",
+        "删掉一个文件。",
+        {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+        destructive=True,
+    )
+    def delete_file(args):
+        return "已删除"
+
+    return registry
+
+
+#: 第一轮就调破坏性工具——审批闸门会在这里发问。
+_DESTRUCTIVE_SCRIPT = [{"tools": [{"name": "delete_file", "input": {"path": "/tmp/x"}}]}]
+
+
+class _Undecidable:
+    """「问不到人」的审批策略：既不批准，也不拒绝。
+
+    这正是「管道里跑、stdin 不是终端」时的真实情形——
+    循环会暂停、留下带挂起事项的检查点。
+    """
+
+    def decide(self, request):
+        return None
 
 
 def _loop(model_name: str = "model-a", **cfg):
@@ -189,6 +221,59 @@ def test_a_removed_approval_channel_is_a_drift_when_nothing_is_pending():
         loop.resume(cp)
 
     assert "审批通道没了" in str(exc.value)
+
+
+def test_a_removed_approval_channel_is_not_a_drift_when_something_is_pending():
+    """挂着待批的调用时，审批通道没了**不拦**——只说一声。
+
+    那次调用一定停着等人（没人批准就不会执行，ADR-0003 的 fail-closed），
+    通道没了不改变它的命运。**拦它反而是误伤**：
+    命令行印出来的续跑命令总是带 `--with-approval`，
+    而「当初那次」如果是开着审批停下来的，去掉审批通道去续跑
+    是最自然的一种操作。
+    """
+    registry = _destructive_registry()
+    loop = ReActLoop(
+        model=ScriptedModel(_DESTRUCTIVE_SCRIPT),
+        registry=registry,
+        config=AgentConfig(
+            model="model-a",
+            max_turns=5,
+            approval_policy=_Undecidable(),
+        ),
+    )
+    paused = loop.run("删掉 /tmp/x")
+    assert paused.stop_reason == STOP_PENDING_APPROVAL
+    assert paused.checkpoint is not None
+    assert paused.checkpoint.pending_approval is not None
+
+    # 续跑时**没有**审批策略了。
+    loop2 = ReActLoop(
+        model=ScriptedModel(_FIRST_SCRIPT),
+        registry=registry,
+        config=AgentConfig(model="model-a", max_turns=5),
+    )
+    result = loop2.resume(paused.checkpoint)
+
+    # 通道没了 = **决定不了**（继续停着等人），不是放行，也不是拒绝。
+    assert result.stop_reason == STOP_PENDING_APPROVAL
+    assert any("审批通道没了" in w for w in _warnings(result))
+
+
+def test_naming_the_same_model_explicitly_is_not_a_drift():
+    """把**同一个**模型写出来两次，不算换模型。
+
+    这一条是被一条 README 例子逼出来的：那条例子写着
+    「续跑时配置对不上会报错退出」，用的却是 `--model deepseek-chat`——
+    而那正是默认模型，于是配置**根本没对不上**，那条报错从来没发生过。
+
+    钉住它：模型名一样 -> 不是漂移。**换模型才算**。
+    """
+    cp = _checkpoint_from(model="deepseek-chat")
+    loop = _loop("deepseek-chat", max_turns=5, script=[{"text": "好了"}])
+    result = loop.resume(cp)
+
+    assert result.stop_reason == STOP_COMPLETED
 
 
 # --- 漂移：只提醒、不拦的几条 ------------------------------------------------

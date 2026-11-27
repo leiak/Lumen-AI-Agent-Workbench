@@ -346,6 +346,25 @@ def test_every_model_error_is_a_runtime_error():
         assert issubclass(cls, RuntimeError)
 
 
+def test_the_default_model_name_is_the_same_as_naming_it_explicitly(monkeypatch):
+    """默认模型的名字，必须和**把它显式写出来**得到的一模一样。
+
+    这一条是被一条 README 例子逼出来的：那条例子想演示「续跑时换了模型
+    会报配置漂移」，用的却是 `--model deepseek-chat`——
+    而那正是默认模型，于是配置**根本没对不上**，那条报错从来没发生过。
+
+    这里钉住的是反面那条：**默认值与显式写法必须一致**。
+    否则哪天默认值改了（`deepseek-chat` → `deepseek-flash`），
+    用户命令里写死的 `--model deepseek-chat` 会在续跑时突然报「配置漂移」——
+    而他什么都没改。
+    """
+    monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
+    default = DeepSeekModel(client=object()).name
+
+    assert default == "deepseek-chat", "默认模型名变了的话，改这里，并想清楚续跑的人会看到什么"
+    assert DeepSeekModel(model=default, client=object()).name == default
+
+
 class _RaisingClient:
     """只会抛异常的假 client。"""
 

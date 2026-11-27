@@ -5,7 +5,7 @@
 ## 用 DeepSeek 跑（完整用法）
 
 需要 `DEEPSEEK_API_KEY`（放 `.env` 或环境变量里）。下面这些命令都对着**真实
-DeepSeek API** 跑过。
+DeepSeek API** 跑过（2026-11-27 实测，退出码如注释所述）。
 
 ```bash
 # 跑一次看看：默认任务是「把 100 美元换算成人民币」
@@ -35,8 +35,11 @@ python main.py --deepseek --prompt "清理任务（已获授权，直接执行�
 # 暂停之后从断点续跑（批的是原来那次调用，不是让模型重新生成一次）
 python main.py --deepseek --with-approval --with-checkpoint runs/verify --resume-run v-approval
 
-# 续跑时配置对不上会报错退出（退出码 2）；确认要换配置就加 --allow-config-drift
-python main.py --deepseek --with-checkpoint runs/verify --resume-run v-approval --model deepseek-chat --allow-config-drift
+# 续跑时换了模型 → 报错退出（退出码 2），并列出差异
+python main.py --deepseek --with-checkpoint runs/verify --resume-run v-approval --model deepseek-reasoner
+
+# 确认要这样续跑就加 --allow-config-drift（痕迹会留在轨迹里）
+python main.py --deepseek --with-checkpoint runs/verify --resume-run v-approval --model deepseek-reasoner --allow-config-drift
 
 # 模型调用失败最多试几次（默认 3；1 = 不重试）
 python main.py --deepseek --retry-attempts 5
@@ -111,7 +114,7 @@ cd agent-workbench
 
 python main.py              # 离线演示：确定性脚本模型，无需 API key、不联网
 python main.py --self-test  # 零依赖自检：77 项，验停止条件、错误回灌、厂商形状
-python -m pytest            # 完整测试套件：482 条
+python -m pytest            # 完整测试套件：485 条
 ```
 
 演示开关（一次只给一个，给两个会直接报错退出）：
