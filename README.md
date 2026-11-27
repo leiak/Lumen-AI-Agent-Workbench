@@ -1,5 +1,9 @@
 # 智能体工作台 · Agent Workbench
 
+[![CI](https://github.com/leiak/Lumen-AI-Agent-Workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/leiak/Lumen-AI-Agent-Workbench/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 > 可中断、可验证、人在环的最小智能体工作台。
 
 ## 用 DeepSeek 跑（完整用法）
@@ -109,8 +113,8 @@ key 写错了、请求写错了这类**不重试**）。每次失败都在轨迹
 ## 安装与运行
 
 ```bash
-git clone https://github.com/<OWNER>/agent-workbench.git
-cd agent-workbench
+git clone https://github.com/leiak/Lumen-AI-Agent-Workbench.git
+cd Lumen-AI-Agent-Workbench
 
 python main.py              # 离线演示：确定性脚本模型，无需 API key、不联网
 python main.py --self-test  # 零依赖自检：77 项，验停止条件、错误回灌、厂商形状
@@ -138,7 +142,7 @@ python main.py --deepseek   # 真 DeepSeek API（要 DEEPSEEK_API_KEY）
 也可以装成命令行工具：
 
 ```bash
-pip install "git+https://github.com/<OWNER>/agent-workbench.git"
+pip install "git+https://github.com/leiak/Lumen-AI-Agent-Workbench.git"
 agentworkbench --help
 ```
 
