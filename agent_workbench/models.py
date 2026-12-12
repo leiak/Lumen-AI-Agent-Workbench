@@ -79,6 +79,16 @@ class Model:
 
     name = "model"
 
+    #: 我报回来的 token 数是**真实测量**吗？
+    #:
+    #: 「服务端把提示词截断了没有」这一整套推断（截断检测、按容量裁历史、
+    #: 瘦身工具定义）全靠这个数作依据——它是服务端对**这一次请求**的计量。
+    #: 离线脚本模型报的是一个固定值，不是测量：拿它去跟「我们发过去多大」比，
+    #: 会得出「服务端装不下」这种**假结论**（见 ADR-0040）。
+    #:
+    #: 只有适配器知道自己报的是什么数，所以这个口径由适配器声明。
+    reports_real_usage = True
+
     def render_messages(self, buffer: MessageBuffer) -> list[dict[str, Any]]:  # pragma: no cover - 抽象
         raise NotImplementedError
 
@@ -468,7 +478,14 @@ class ScriptedModel(Model):
     """离线确定性模型：按剧本逐回合返回工具调用，用于测试与演示。
 
     剧本项形如 {"text": "...", "tools": [{"name": ..., "input": {...}}]}。
+
+    **它报回来的 token 数不是测量**：脚本模型没有服务端窗口，
+    `input_tokens` 只是一个固定值（剧本里可以逐项覆盖）。
+    所以 ``reports_real_usage`` 是 ``False``——服务端窗口那一整套推断
+    在它身上没有依据（见 ADR-0040）。
     """
+
+    reports_real_usage = False
 
     def __init__(self, script: list[dict[str, Any]], name: str = "scripted") -> None:
         self.name = name

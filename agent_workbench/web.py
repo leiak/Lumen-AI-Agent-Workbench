@@ -10,6 +10,8 @@ harness 层的 Python 工具函数（``fetch_url`` / ``get_fx_rate``）。
 
 * 只允许 ``http`` / ``https``；默认**禁止**访问内网 / 回环地址（SSRF 防护），
   本地调试可显式打开（``allow_private=True``）；
+* 校验**每一次**实际发出的请求，包括**重定向之后的目标**——
+  只校验入口地址的话，一个 302 就能把防护绕过去；
 * 响应正文有大小上限，超出截断，避免一张大页面塞爆上下文；
 * 抓取失败**不抛到循环**——由 ToolRegistry 变成一条**非空**错误观察，
   模型看得到「为什么失败」，才能决定是重试还是换来源；
@@ -157,18 +159,46 @@ def check_url(url: str, allow_private: bool = False) -> str:
     raise FetchError(f"拒绝访问内网地址 {shown}（{host}）：抓取工具默认只允许公网地址")
 
 
-def _build_opener(trust_env: bool) -> urllib.request.OpenerDirector:
+class _CheckedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跟随重定向之前，**把目标地址重新校验一遍**。
+
+    **为什么**：``check_url`` 只校验**请求开始时**的那个地址。
+    而 urllib 默认的 opener 会自动跟随 30x——跟随后的目标**没有再过校验**。
+    于是模型只要给一个公网地址，让它 302 到 ``http://169.254.169.254/``，
+    本机就替它去请求了云元数据接口：SSRF 防护被一个跳转绕过去。
+    """
+
+    def __init__(self, allow_private: bool = False) -> None:
+        super().__init__()
+        self._allow_private = allow_private
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:  # urllib 自己判定这个跳转不值得跟
+            return None
+        try:
+            check_url(new.full_url, allow_private=self._allow_private)
+        except FetchError as exc:
+            raise FetchError(f"拒绝跟随重定向到 {new.full_url}：{exc}") from exc
+        return new
+
+
+def _build_opener(trust_env: bool, allow_private: bool = False) -> urllib.request.OpenerDirector:
     """构造 opener。
 
     ``trust_env=True``（默认）走系统代理——Windows 上会读注册表里的代理设置；
     如果代理把 CONNECT 隧道重置了，可以用 ``NO_PROXY=域名`` 绕过，
     或者设 ``AGENT_FETCH_NO_PROXY=1`` 彻底不走代理。
+
+    重定向处理器换成了 ``_CheckedRedirectHandler``——
+    跟随之前重新校验目标地址（见那里的说明）。
     """
     if trust_env and _env_flag("AGENT_FETCH_NO_PROXY"):
         trust_env = False
+    handlers: list[Any] = [_CheckedRedirectHandler(allow_private=allow_private)]
     if trust_env:
-        return urllib.request.build_opener()
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(*handlers)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), *handlers)
 
 
 @dataclass
@@ -195,14 +225,18 @@ def http_get(
     trust_env: bool = True,
     opener: urllib.request.OpenerDirector | None = None,
 ) -> HttpResult:
-    """抓一个 URL，返回正文。失败抛 FetchError。"""
+    """抓一个 URL，返回正文。失败抛 FetchError。
+
+    ``opener`` 是给测试用的注入点——**注入的 opener 自己负责重定向策略**：
+    默认造出来的 opener 会在跟随之前重新校验目标地址。
+    """
     url = check_url(url, allow_private=allow_private)
     host = urllib.parse.urlparse(url).hostname or ""
     if trust_env and not _host_is_public(host):
         # 内网/本机地址不走系统代理：代理只对外网有意义，
         # 而且 Windows 的注册表代理常常不排除 localhost。
         trust_env = False
-    op = opener or _build_opener(trust_env)
+    op = opener or _build_opener(trust_env, allow_private=allow_private)
     request = urllib.request.Request(
         url,
         headers={

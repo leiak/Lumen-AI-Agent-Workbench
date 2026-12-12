@@ -17,6 +17,7 @@
     run_config.py  运行配置快照与漂移核对（续跑前对一次配置）
     usage.py       token 分账与成本核算（内置价格表）
     skills.py      本地 markdown 技能库 -> 模型可调用的 skill 工具
+    fs_tools.py    只读文件工具（read_file / list_dir / grep，限根内）
     web.py         HTTP 抓取 / 汇率获取（harness 层工具，不是 bash）
     workbench.py   示例工具 + 真实模型上的三件套装配
     demo.py        离线演示
@@ -68,6 +69,12 @@ from .gates import (
     GateVerdict,
     RegexGate,
     SubprocessGate,
+)
+from .fs_tools import (
+    FsError,
+    default_root,
+    register_fs_tools,
+    resolve_in_root,
 )
 from .loop import (
     STOP_API_ERROR,
@@ -170,6 +177,7 @@ __all__ = [
     "DenyAll",
     "FetchError",
     "FileCheckpointStore",
+    "FsError",
     "FxSource",
     "Gate",
     "GateVerdict",
@@ -227,6 +235,7 @@ __all__ = [
     "TrajectoryEvent",
     "Usage",
     "build_demo_registry",
+    "default_root",
     "default_skills_root",
     "estimate_cost",
     "extract_rate",
@@ -237,8 +246,10 @@ __all__ = [
     "parse_skill_file",
     "price_for",
     "prompt_injection_guardrail",
+    "register_fs_tools",
     "register_skill_tool",
     "register_web_tools",
+    "resolve_in_root",
     "run_workbench",
     "validate_schema",
 ]

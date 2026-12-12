@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-workbench"
-version = "0.2.0"
+version = "0.3.0"
 description = "智能体工作台（Agent Workbench）——可中断、可验证、人在环的最小智能体工作台"
 readme = "README.md"
 requires-python = ">=3.11"

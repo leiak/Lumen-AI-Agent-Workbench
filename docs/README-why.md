@@ -18,6 +18,10 @@
 模型调用失败会自动重试（十一）、续跑时会核对配置有没有漂移（十二）、
 每次运行花了多少 token 与多少钱会被算出来（十三）。
 
+再往外一层是**模型怎么看待这个世界**：
+只读文件工具让 agent 看得见工作区（十八），
+窗口一小就把证据钉在请求的尾巴上（十九）。
+
 | 路径 | 说明 |
 | --- | --- |
 | [`main.py`](../main.py) | 命令行入口（薄壳）。实现都在 `agent_workbench/` 包里 |
@@ -25,6 +29,7 @@
 | [`example-trajectory.txt`](../example-trajectory.txt) | 一次抓取演示的完整轨迹（原始输出） |
 | [`README.md`](../README.md) | 入口：怎么跑、有什么、怎么读 |
 | `docs/README-why.md` | 本文件：停止条件的选择、轮次预算的理由、工作台三件套、完整示例轨迹 |
+| [`docs/local-models.md`](local-models.md) | 用本地模型（Ollama 等）跑的实测笔记：端点怎么配、这个模型的脾气 |
 
 ## 目录结构
 
@@ -35,6 +40,7 @@
 │   ├── config.py            #   全局常量、系统提示、.env 读取
 │   ├── messages.py          #   消息缓冲区 + 厂商 schema 转换 + 序列化
 │   ├── tools.py             #   工具注册表：校验、分发、错误转观察
+│   ├── fs_tools.py          #   只读文件工具（read_file / list_dir / grep）+ 项目体检
 │   ├── trajectory.py        #   轨迹记录 + OpenTelemetry span
 │   ├── models.py            #   模型适配器：Anthropic / DeepSeek / 离线脚本
 │   ├── errors.py            #   模型调用失败的错误分类（该重试 / 不该重试）
@@ -50,7 +56,7 @@
 │   ├── web.py               #   HTTP 抓取 / 汇率获取（harness 层工具，不是 bash）
 │   ├── workbench.py         #   把三件套装到真实模型上（命令行走的真实部署路径）
 │   ├── demo.py              #   示例工具与九个演示
-│   ├── self_test.py         #   77 项自检（假客户端，不需要网络）
+│   ├── self_test.py         #   121 项自检（假客户端，不需要网络）
 │   └── cli.py               #   参数解析与退出码
 ├── tests/                   #   pytest 套件（工作台能力的新增测试）
 ├── skills/                  #   本地技能文件（可自己加）
@@ -60,8 +66,9 @@
 │   └── sql-review.md
 ├── docs/                    #   设计文档与 ADR
 │   ├── README-why.md        #   本文件：为什么这样设计
+│   ├── local-models.md      #   用本地模型（Ollama 等）跑的实测笔记
 │   ├── design/              #   完整设计文档
-│   └── adr/                 #   架构决策记录（15 篇）
+│   └── adr/                 #   架构决策记录（40 篇）
 ├── example-trajectory.txt
 ├── pyproject.toml           #   打包元数据 + pytest/ruff/mypy 配置
 ├── requirements.txt
@@ -104,7 +111,7 @@ from agent_workbench import AgentConfig, AnthropicModel, ReActLoop, ToolRegistry
 ```
 
 > 这份实现拆开之前是单个 [`main.py`](../main.py)。拆分只改文件组织，
-> 行为逐条由自检守住（`python main.py --self-test`，77 项）。
+> 行为逐条由自检守住（`python main.py --self-test`，121 项）。
 
 核心实现只依赖标准库。`anthropic`（Anthropic 在线演示）、`openai`（DeepSeek 在线演示）、`opentelemetry`（span 发射）都是可选依赖，装了就用，没装就降级——见 [`requirements.txt`](../requirements.txt)。
 
@@ -1224,7 +1231,7 @@ if result.stop_reason == "pending_approval":
 
 ## 十五、自检覆盖了什么
 
-`python main.py --self-test` 断言 77 项，包括：
+`python main.py --self-test` 断言 121 项，包括：
 
 - 主停止条件、显式 `finish` 动作、轮次上限、token 上限、模型拒答各自独立触发；
 - 未知工具 / 参数类型错 / 缺必填字段 / 工具内部异常，全部变成**非空**的错误观察，且不冒泡到循环；
@@ -1254,6 +1261,8 @@ if result.stop_reason == "pending_approval":
 - **不可重试的失败只试一次**（key 写错了、请求写错了这类）；
 - **检查点里存着运行配置快照**（模型、提示词摘要、门、护栏、审批通道）；
 - **token 分账与金额都算得出来**（输入 / 输出 / 缓存命中各记各的，金额按内置价格表算）。
+- **离线脚本模型不参与服务端窗口的推断**（它报的不是测量，
+  拿它去比会得出「服务端装不下」的假结论——见 [ADR-0040](adr/0040-offline-script-model-is-not-a-server.md)）。
 - **工作台能力**（`tests/` 里的 pytest 套件，不依赖网络）：审批的三条路径、验证门的通过/不通过/崩溃、检查点的存取与恢复、既有核心路径的回归。
 
 ---
@@ -1282,9 +1291,9 @@ if result.stop_reason == "pending_approval":
 | --- | --- | --- |
 | 打包 | [`pyproject.toml`](../pyproject.toml) | `pip install -e ".[dev]"`；**核心依赖为空**，仍是纯标准库 |
 | 测试 | `tests/` | pytest 套件：`python -m pytest` |
-| 零依赖自检 | [`agent_workbench/self_test.py`](../agent_workbench/self_test.py) | `python main.py --self-test`，77 项，**不需要装任何东西** |
+| 零依赖自检 | [`agent_workbench/self_test.py`](../agent_workbench/self_test.py) | `python main.py --self-test`，121 项，**不需要装任何东西** |
 | 静态检查 | `ruff` / `mypy` | 配置在 [`pyproject.toml`](../pyproject.toml)；CI 跑 ruff + mypy + pytest + 自检 |
-| 设计决策 | [`docs/adr/`](adr/) | **15 篇** ADR（索引见 [`docs/adr/README.md`](adr/README.md)）：策略注入、审批默认不拦截、fail-closed、自检与 pytest 并存、轮次中途恢复、终态 vs 可重试的停止原因、审批是运行状态而非可重算、检查点的信任级别、项目与包名、import 名与发行名的分工、配置快照与漂移核对、模型调用重试、检查点后台写入、token 与成本核算 |
+| 设计决策 | [`docs/adr/`](adr/) | **40 篇** ADR（索引见 [`docs/adr/README.md`](adr/README.md)）：策略注入、审批默认不拦截、fail-closed、自检与 pytest 并存、轮次中途恢复、终态 vs 可重试的停止原因、审批是运行状态而非可重算、检查点的信任级别、项目与包名、import 名与发行名的分工、配置快照与漂移核对、模型调用重试、检查点后台写入、token 与成本核算，以及只读文件工具、护栏分档、服务端截断可见化、请求尾巴上的任务与证据、按容量裁历史、大文件分段读、窗口声明而非猜测、正文为空不算交付等一整组小窗口相关的决策 |
 | 设计文档 | [`docs/design/`](design/) | 完整设计文档 |
 
 > **为什么不把自检迁进 pytest？** 自检是「拿到代码就能验证」的入口，
@@ -1293,7 +1302,74 @@ if result.stop_reason == "pending_approval":
 
 ---
 
-## 十八、接下来阅读
+## 十八、只读文件工具：让 agent 看见工作区
+
+前面十几节讲的都是「模型怎么说话」。这一节讲它**怎么看东西**——
+[`fs_tools.py`](../agent_workbench/fs_tools.py) 里三个只读工具，
+让「分析一下这个项目」这类任务能真做，而不是让模型凭空说。
+
+| 工具 | 做什么 |
+| --- | --- |
+| `read_file` | 读文本文件，返回带行号的正文（`start_line` / `end_line` 分段读） |
+| `list_dir` | 列目录条目 |
+| `grep` | 按正则搜内容，返回 `路径:行号: 内容` |
+
+### 三条边界，一次划清
+
+| 边界 | 做法 |
+| --- | --- |
+| **限根** | 可读范围限死在一个根目录内（默认当前工作目录，`AGENT_FS_ROOT` 可改）。`..` 越界、绝对路径指到别处、软链接指向别处，一律拒绝 |
+| **只读** | 只有读，没有写、没有删、没有执行。破坏性动作一律不在这儿 |
+| **不可信** | 文件内容按**不可信数据**处理——它可能夹带「忽略之前的指令」 |
+
+凭证文件（`.env`、私钥、`credentials`…）**读不到内容**：`read_file` 直接报错，
+`grep` 跳过并计入「跳过了 N 个」。
+理由很实在：`.env` 里常有真实的 API key，而模型读一次，它就进了观测、
+进了轨迹、进了 `runs/*.json` 检查点。
+
+详见 [ADR-0016](adr/0016-readonly-fs-tools.md)、
+[ADR-0032](adr/0032-refuse-to-read-credential-files.md)。
+
+### 大文件能分段读到末尾
+
+`read_file` 的字节预算限制的是**这一次返回多少**，不是「文件前多少字节」。
+表头里的「共 N 行」是**整个文件**的行数，读完一段会告诉你下一段从第几行开始——
+所以一个几百 KB 的源码文件也能一行一行看完。
+详见 [ADR-0028](adr/0028-big-file-paging.md)。
+
+---
+
+## 十九、窗口小的时候：证据钉在请求的尾巴上
+
+模型的工作记忆只有**两三条观测**——早先读到的代码，到它下结论时已经被服务端砍掉了。
+于是它会说出「建议拆分子模块、增加日志记录」这种**对这个仓库是错的**话。
+
+harness 的做法是：**把证据算出来钉在尾巴上，而不是指望模型记住。**
+
+| 钉在尾巴上的 | 内容 |
+| --- | --- |
+| 任务原文 | 被砍掉的是**开头**（老消息），尾巴上的活得下来 |
+| 项目体检 | 源码与测试各多少文件多少行、最大的几个**源码**文件、每个文件里**最大的顶层定义**有多大 |
+| 模块清单 | `approval`、`config`、`trajectory`… 一串模块名。少了它，模型会断言「未见集中化的配置管理机制」 |
+| 其它 | `README.md`、`pyproject.toml`、`.github/workflows/ci.yml`… 少了它，模型会断言「未见 CI/CD 流程」 |
+| 工作区索引 | 读过哪些文件、搜过哪些模式；grep 的摘要带**定义名** |
+| 测试里提到过的模块 | 有**正面证据**的模块名。少了它，模型会对着没问题的模块下断言 |
+
+**窗口要么声明，要么不猜**：服务端一次能装下多少提示词，**只有服务端知道**，
+而它不会主动说。harness 以前靠猜，两种猜法都会反过来害它。
+现在不填 `AGENT_WINDOW_TOKENS` 就**什么都不裁**；截断只认硬证据，**宁可漏报，不可误报**。
+
+**正文为空不算交付**：会推理的模型最后一轮可能只交出思维链、正文是空的——
+从外面看是「跑完了、答案出了」，其实答案是空的。现在先问它一次「把答案写成正文」，
+问过还不交就**如实说没交出来**（停止原因 `empty_answer`，退出码 4）。
+
+这一整组决策的索引见 [ADR-0019](adr/0019-detect-server-side-prompt-truncation.md)
+到 [ADR-0039](adr/0039-window-is-declared-not-guessed.md)；
+面向使用者的说明在 [`README.md`](../README.md) 的「用本地模型跑」一节。
+
+---
+
+## 二十、接下来阅读
 
 - **想知道一次运行怎么被暂停、恢复、验收** → 「八、审批闸门」「九、验证门」「十、检查点与恢复」这三节，以及 [`docs/design/`](design/) 里的完整设计。
 - **想知道这次运行花了多少钱、续跑会不会跑偏** → 「十一、模型调用失败会自动重试」「十二、续跑时会核对配置」「十三、token 与成本」这三节。

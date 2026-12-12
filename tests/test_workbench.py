@@ -22,6 +22,7 @@ from agent_workbench.checkpoint_writer import BackgroundCheckpointWriter
 from agent_workbench.loop import (
     STOP_COMPLETED,
     STOP_GATE_FAILED,
+    STOP_MAX_TURNS,
     STOP_PENDING_APPROVAL,
     AgentResult,
 )
@@ -360,6 +361,19 @@ def test_exit_codes_distinguish_delivered_paused_and_not_delivered(capsys):
     assert "gate_failed" in capsys.readouterr().out
 
 
+def test_running_out_of_turns_says_how_to_give_the_model_more_room(capsys):
+    """「跑了一点就停了」最常见的原因是轮次用完了——要说下一步怎么办。
+
+    只印一个 ``max_turns`` 等于把话咽回去：
+    用户不知道是该加轮次、还是该换个模型。
+    """
+    args = cli.build_parser().parse_args(["--deepseek"])
+
+    assert cli._run_exit_code(_result(STOP_MAX_TURNS), args, None) == 4
+    out = capsys.readouterr().out
+    assert "--max-turns" in out, out
+
+
 def test_a_pause_in_a_pipe_says_that_the_resume_command_needs_a_terminal(capsys):
     """管道里问不到人 -> 别只印一条「粘上去就能续跑」的命令。
 
@@ -531,3 +545,17 @@ def test_the_checkpoint_still_lands_on_disk_with_the_background_writer(tmp_path)
 
     assert result.stop_reason == STOP_COMPLETED
     assert (tmp_path / "job-bg.json").is_file()
+
+
+def test_max_tokens_can_be_lowered_by_env(monkeypatch):
+    """`AGENT_MAX_TOKENS` 能把单次响应的输出上限调小（本地模型常用）。"""
+    monkeypatch.setenv("AGENT_MAX_TOKENS", "2048")
+    assert workbench._max_tokens() == 2048
+
+
+def test_max_tokens_falls_back_on_a_broken_env_value(monkeypatch):
+    """写错的值不该把整条链路搞坏——回落到默认值。"""
+    monkeypatch.setenv("AGENT_MAX_TOKENS", "很多")
+    assert workbench._max_tokens() == workbench.DEFAULT_MAX_TOKENS
+    monkeypatch.setenv("AGENT_MAX_TOKENS", "0")
+    assert workbench._max_tokens() == workbench.DEFAULT_MAX_TOKENS

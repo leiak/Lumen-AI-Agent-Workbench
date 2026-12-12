@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from typing import Any, TextIO
@@ -26,6 +27,7 @@ from .approval import ApprovalDecision, ApprovalPolicy, ApprovalRequest
 from .checkpoint import FileCheckpointStore
 from .checkpoint_writer import BackgroundCheckpointWriter
 from .config import DEFAULT_MODEL, load_dotenv
+from .fs_tools import register_fs_tools
 from .gates import RegexGate
 from .loop import (
     AgentConfig,
@@ -57,11 +59,32 @@ DEFAULT_CHECKPOINT_DIR = "runs/"
 # 1. 示例工具（从 demo.py 搬过来）
 # ---------------------------------------------------------------------------
 
+def build_fs_registry(
+    *,
+    root: str | None = None,
+    max_lines: int | None = None,
+    max_bytes: int | None = None,
+) -> ToolRegistry:
+    """只带三个**只读文件工具**的注册表（``read_file`` / ``list_dir`` / ``grep``）。
+
+    **什么时候用它**：任务就是「看看这个项目」的时候。
+    工具定义也占上下文窗口（每个工具几十到几百 token），
+    而本地模型的窗口常常只有几千——
+    把用不上的工具（计算器、键值存储、抓网页）撤掉，
+    一是省窗口，二是少一个让模型跑去试的岔路。
+    """
+    registry = ToolRegistry()
+    register_fs_tools(registry, root=root, max_lines=max_lines, max_bytes=max_bytes)
+    return registry
+
+
 def build_demo_registry(
     skills_root: str | None = None,
     *,
     with_web: bool = False,
     allow_private_fetch: bool = False,
+    with_fs: bool = False,
+    fs_root: str | None = None,
 ) -> ToolRegistry:
     """一组示例工具：calculator、kv_store 的增删查，外加一个“不可信文档”工具。
 
@@ -71,6 +94,10 @@ def build_demo_registry(
     ``with_web=True`` 时再注册两个抓取工具（``fetch_url`` / ``get_fx_rate``），
     让 skill 能去官网取数据。抓取是 harness 层的 Python 工具，不是 bash。
     ``allow_private_fetch=True`` 会放开内网地址限制——只在本地测试里用。
+
+    ``with_fs=True`` 时再注册三个**只读**文件工具（``read_file`` / ``list_dir`` /
+    ``grep``），让 agent 能看见工作区里的真实文件（见 `fs_tools.py`）。
+    ``fs_root`` 指定可读范围，默认为当前工作目录。
 
     **`kv_delete` 是破坏性的**（`destructive=True`）：删的是这个注册表自己的
     内存字典，**不碰磁盘**。它存在的意义是让「审批闸门」在示例里**看得见效果**
@@ -181,6 +208,10 @@ def build_demo_registry(
     if with_web:
         register_web_tools(registry, allow_private=allow_private_fetch)
 
+    # 只读文件工具（可选）：让 agent 能看见工作区里的真实文件
+    if with_fs:
+        register_fs_tools(registry, root=fs_root)
+
     return registry
 
 
@@ -283,10 +314,35 @@ def build_model(provider: str, model_name: str | None = None) -> Model:
     是那种「跑起来了但结果不对劲」的失败。
     """
     if provider == "anthropic":
-        return AnthropicModel(model=model_name or DEFAULT_MODEL)
+        return AnthropicModel(model=model_name or DEFAULT_MODEL, max_tokens=_max_tokens())
     if provider == "deepseek":
         return DeepSeekModel(model=model_name)
     raise ValueError(f"未知的厂商：{provider!r}（只认 'anthropic' / 'deepseek'）")
+
+
+#: 单次响应预留的输出 token 上限（默认，与 AnthropicModel 的默认值一致）。
+DEFAULT_MAX_TOKENS = 16000
+
+
+def _max_tokens() -> int:
+    """单次响应的输出上限：``AGENT_MAX_TOKENS`` 覆盖默认值。
+
+    **本地模型常常要调小。** 一次响应要预留的输出空间会**占掉上下文窗口**：
+    Ollama 的兼容端点按「窗口 - max_tokens」算还能塞多少提示词——
+    窗口 4096 而 max_tokens 给 16000 时，提示词会被砍掉一大半，
+    模型连工具定义都看不见（表现为「明明有工具，它就是不调」）。
+
+    写错的值（不是数字、非正数）一律回落到默认值：**不因为一个环境变量
+    就把整条链路搞坏**。
+    """
+    raw = os.environ.get("AGENT_MAX_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_MAX_TOKENS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_TOKENS
+    return value if value > 0 else DEFAULT_MAX_TOKENS
 
 
 def run_workbench(
@@ -304,6 +360,7 @@ def run_workbench(
     allow_config_drift: bool = False,
     background_checkpoint: bool = True,
     retry_attempts: int | None = None,
+    max_turns: int | None = None,
 ) -> AgentResult:
     """跑一次运行，三件套按需接上。
 
@@ -318,7 +375,13 @@ def run_workbench(
       * `registry` / `model` —— 换掉示例工具 / 模型（测试与自定义用）；
       * `allow_config_drift` —— 续跑时**跳过**配置漂移核对（默认不跳）；
       * `background_checkpoint` —— 检查点**后台写入**（默认开）；
-      * `retry_attempts` —— 模型调用失败最多试几次（`None` = 用默认的 3 次）。
+      * `retry_attempts` —— 模型调用失败最多试几次（`None` = 用默认的 3 次）；
+      * `max_turns` —— 轮次上限（`None` = 用默认的 `TaskClass.SHORT` = 10）。
+
+    **轮次上限按任务的规模给**：短任务 10 轮够用，
+    「分析一个项目」这种要看十几份材料的任务，10 轮会在半路上停住
+    （停下来的样子是「答案还是空的」——不是失败，是没跑完）。
+    命令行用 `--max-turns` 给。
 
     **续跑时不传 `approval`**：`resume()` 会**重新问一次策略**。
     人先前给过的批准不可再推导，但策略问得出「这次批不批」——
@@ -339,14 +402,17 @@ def run_workbench(
         model = build_model(provider, model_name)
 
     if registry is None:
-        registry = build_demo_registry(with_web=True)
+        # 在线运行带上**只读文件工具**：agent 能看见工作区里的真实文件，
+        # 才可能对「这个项目」给出基于代码的回答，而不是反问「请提供内容」。
+        registry = build_demo_registry(with_web=True, with_fs=True)
         # 预置一条汇率数据，让模型有一次成功的工具调用（实时抓取失败时的兜底）
-        registry.call("kv_set", {"key": "fx_rate", "value": "7.25"})
+        if registry.get("kv_set") is not None:
+            registry.call("kv_set", {"key": "fx_rate", "value": "7.25"})
 
     store = FileCheckpointStore(checkpoint_dir) if checkpoint_dir else None
     config = AgentConfig(
         model=model.name,
-        max_turns=TaskClass.SHORT,
+        max_turns=TaskClass.SHORT if max_turns is None else max_turns,
         guardrail=prompt_injection_guardrail,
         # 重试策略：**默认开、最多 3 次**（见 ADR-0013）。
         # `retry_attempts` 给了就按给的来（1 = 不重试）。
@@ -393,9 +459,11 @@ def run_workbench(
 __all__ = [
     "DEFAULT_CHECKPOINT_DIR",
     "DEFAULT_GATE_PATTERN",
+    "DEFAULT_MAX_TOKENS",
     "DEFAULT_TASK",
     "InteractiveApproval",
     "build_demo_registry",
+    "build_fs_registry",
     "build_model",
     "run_workbench",
 ]

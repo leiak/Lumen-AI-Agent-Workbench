@@ -176,6 +176,47 @@ def test_retry_attempts_without_a_real_model_run_is_rejected():
     assert cli.main(["--retry-attempts", "5"]) == 2
 
 
+# ---------------------------------------------------------------------------
+# 任务文本：--prompt 与位置参数
+# ---------------------------------------------------------------------------
+
+
+def test_the_task_can_be_given_as_a_positional_argument(monkeypatch, capsys):
+    """位置参数是任务文本的第二个入口。
+
+    早先 `python main.py --live --model X "任务"` 报的是 argparse 的
+    「unrecognized arguments」——那句话说的是「参数不认识」，
+    而人真正想问的是「任务怎么给我」。
+    """
+    _patch_model(monkeypatch)
+    assert cli.main(["--deepseek", "把 100 美元换算成人民币"]) == 0
+    assert "把 100 美元换算成人民币" in capsys.readouterr().out
+
+
+def test_the_positional_task_is_the_same_thing_as_the_prompt(monkeypatch, capsys):
+    """两个入口给的是**同一个**任务——跑出来的轨迹应该一模一样。"""
+    _patch_model(monkeypatch)
+    assert cli.main(["--deepseek", "同一个任务"]) == 0
+    positional = capsys.readouterr().out
+    assert cli.main(["--deepseek", "--prompt", "同一个任务"]) == 0
+    assert capsys.readouterr().out == positional
+
+
+def test_giving_the_task_twice_is_rejected():
+    """位置参数与 --prompt 同时给 -> 说清楚用哪个，不默默挑一个。"""
+    assert cli.main(["--deepseek", "--prompt", "甲", "乙"]) == 2
+
+
+def test_a_positional_task_without_a_real_model_run_is_rejected():
+    """任务文本只对真实模型运行有意义——离线演示里它没有对象。"""
+    assert cli.main(["分析一下这个项目"]) == 2
+
+
+def test_a_positional_task_cannot_be_combined_with_a_resume():
+    """续跑的任务来自检查点——再给一个任务文本会被静默忽略，所以要报错。"""
+    assert cli.main(["--deepseek", "--resume-run", "job-1", "另一个任务"]) == 2
+
+
 def test_retry_attempts_below_one_is_rejected():
     """0 次尝试 = 一次都不试——那不是「重试」，那是「不跑」。"""
     assert cli.main(["--deepseek", "--retry-attempts", "0"]) == 2

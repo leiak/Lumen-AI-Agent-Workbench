@@ -19,6 +19,14 @@ ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
 ROLE_TOOL = "tool"
 ROLE_FINAL = "final"
+
+#: 助手这一轮**一个字都没说**的时候，序列里放的那句话。
+#:
+#: 不能是空的：Anthropic 不收空的 text 块，OpenAI 也不收
+#: 「既没有内容也没有工具调用」的 assistant 消息。
+#: 但这一轮又不能悄悄丢掉——模型得知道**自己没说话**，
+#: 才能在下一轮把正文补上（见 ADR-0037）。
+EMPTY_ASSISTANT_PLACEHOLDER = "（这一轮没有正文）"
 ROLES = (ROLE_USER, ROLE_ASSISTANT, ROLE_TOOL, ROLE_FINAL)
 
 
@@ -231,7 +239,11 @@ class MessageBuffer:
                 for tc in m.tool_calls:
                     blocks.append({"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.input})
                 if not blocks:
-                    blocks.append({"type": "text", "text": ""})
+                    # 空正文也要给一个**非空**的块：Anthropic 不收空的 text 块。
+                    # 而「这一轮没有正文」这件事本身要留在序列里——
+                    # 它是模型真的没说话（见 ADR-0037），
+                    # 悄悄丢掉这一轮，模型会以为自己已经答过了。
+                    blocks.append({"type": "text", "text": EMPTY_ASSISTANT_PLACEHOLDER})
                 out.append({"role": "assistant", "content": blocks})
             elif m.role == ROLE_TOOL:
                 blocks = []
@@ -260,7 +272,12 @@ class MessageBuffer:
             elif m.role == ROLE_FINAL:
                 out.append({"role": "assistant", "content": m.content})
             elif m.role == ROLE_ASSISTANT:
-                msg: dict[str, Any] = {"role": "assistant", "content": m.content or None}
+                msg: dict[str, Any] = {
+                    "role": "assistant",
+                    # 同样不能是空的：OpenAI 也不收「既没有内容也没有工具调用」
+                    # 的 assistant 消息（见 ADR-0037）。
+                    "content": m.content or EMPTY_ASSISTANT_PLACEHOLDER,
+                }
                 if m.thinking:
                     # DeepSeek 的 reasoning 模型用 reasoning_content 承载思维链；
                     # 原样回传可以保持多轮推理的连续性。
